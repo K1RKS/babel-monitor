@@ -286,15 +286,66 @@ function scKeyBlob(s)
     return "";
 }
 
+function hexByte(s)
+{
+    const dig = {
+        "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9,
+        a: 10, b: 11, c: 12, d: 13, e: 14, f: 15
+    };
+    if (length(s) !== 2) {
+        return null;
+    }
+    const hi = dig[substr(s, 0, 1)];
+    const lo = dig[substr(s, 1, 1)];
+    if (hi == null || lo == null) {
+        return null;
+    }
+    return hi * 16 + lo;
+}
+
+/**
+ * AREDN sometimes keys WG neighbors as 00:00:a.b.c.d (IPv4 bytes as MAC).
+ * That encodes the tunnel assignment (often 172.31.x.x).
+ */
+function ipv4FromSyntheticMac(mac)
+{
+    if (!mac) {
+        return "";
+    }
+    const a = split(lc(`${mac}`), ":");
+    if (length(a) !== 6 || a[0] !== "00" || a[1] !== "00") {
+        return "";
+    }
+    const b0 = hexByte(a[2]);
+    const b1 = hexByte(a[3]);
+    const b2 = hexByte(a[4]);
+    const b3 = hexByte(a[5]);
+    if (b0 == null || b1 == null || b2 == null || b3 == null) {
+        return "";
+    }
+    return sprintf("%d.%d.%d.%d", b0, b1, b2, b3);
+}
+
 function readWgLive(store, lqm)
 {
-    /* LQM tracker key per WG iface = the neighbor MAC the node UI shows */
+    /* Per WG iface: neighbor MAC, mesh IP (canonical/br-mesh), tunnel IPv4 from 00:00:… MAC */
     const mac_by_dev = {};
+    const ip_by_dev = {};
+    const tunnel_ip_by_dev = {};
     if (lqm && lqm.trackers) {
         for (let mac in lqm.trackers) {
-            const dev = lqm.trackers[mac].device;
-            if (dev && dev !== "") {
-                mac_by_dev[dev] = mac;
+            const tr = lqm.trackers[mac];
+            const dev = tr.device;
+            if (!dev || dev === "") {
+                continue;
+            }
+            mac_by_dev[dev] = mac;
+            if (tr.canonical_ip && tr.canonical_ip !== "") {
+                ip_by_dev[dev] = `${tr.canonical_ip}`;
+            }
+            const tip = ipv4FromSyntheticMac(mac);
+            if (tip !== "") {
+                tunnel_ip_by_dev[dev] = tip;
             }
         }
     }
@@ -416,6 +467,8 @@ function readWgLive(store, lqm)
                 enabled: en,
                 iface: ifn,
                 mac: (ifn && mac_by_dev[ifn]) ? mac_by_dev[ifn] : "",
+                ip: (ifn && ip_by_dev[ifn]) ? ip_by_dev[ifn] : "",
+                tunnel_ip: (ifn && tunnel_ip_by_dev[ifn]) ? tunnel_ip_by_dev[ifn] : "",
                 port: resolveWgPort(uci_port, peer, iface_ports, [ s.clientip ]),
                 mtu: (peer && peer.mtu) ? peer.mtu : (ifn ? readIfaceMtu(ifn) : sc_mtu_default),
                 last_handshake: peer ? peer.last_handshake : 0,
@@ -453,6 +506,8 @@ function readWgLive(store, lqm)
                 enabled: en,
                 iface: ifn,
                 mac: (ifn && mac_by_dev[ifn]) ? mac_by_dev[ifn] : "",
+                ip: (ifn && ip_by_dev[ifn]) ? ip_by_dev[ifn] : "",
+                tunnel_ip: (ifn && tunnel_ip_by_dev[ifn]) ? tunnel_ip_by_dev[ifn] : "",
                 port: resolveWgPort(uci_port, peer, iface_ports, [ s.netip, s.node ]),
                 mtu: (peer && peer.mtu) ? peer.mtu : (ifn ? readIfaceMtu(ifn) : sc_mtu_default),
                 last_handshake: peer ? peer.last_handshake : 0,

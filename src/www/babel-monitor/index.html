@@ -159,7 +159,9 @@
   .wg-status-quiet { color: var(--warn); }
   .wg-status-never { color: var(--muted); }
   .wg-empty { color: var(--muted); font-size: 12px; padding: 4px 0; }
-  .wg-mac { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
+  .wg-mac, .wg-ip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
+  .wg-ip .wg-mesh-ip { display: block; }
+  .wg-ip .wg-tunnel-ip { display: block; color: var(--muted); font-size: 11px; margin-top: 1px; }
   table.wg-table thead th.wg-sortable {
     cursor: pointer;
     user-select: none;
@@ -688,6 +690,7 @@
           <tr>
             <th class="wg-sortable" data-sort="name">Name<span class="wg-sort-ind"></span></th>
             <th class="wg-sortable" data-sort="mac" title="Neighbor MAC from LQM (as listed on the node's neighbor page)">MAC<span class="wg-sort-ind"></span></th>
+            <th class="wg-sortable" data-sort="ip" title="Mesh IP (br-mesh / canonical) on top; tunnel 172.* under it when encoded in a 00:00:… MAC">IP<span class="wg-sort-ind"></span></th>
             <th class="wg-sortable" data-sort="heard">Last heard<span class="wg-sort-ind"></span></th>
             <th class="wg-sortable" data-sort="status">Status<span class="wg-sort-ind"></span></th>
             <th class="wg-sortable" data-sort="rx">RX / TX<span class="wg-sort-ind"></span></th>
@@ -716,6 +719,7 @@
           <tr>
             <th class="wg-sortable" data-sort="name">Name<span class="wg-sort-ind"></span></th>
             <th class="wg-sortable" data-sort="mac" title="Neighbor MAC from LQM (as listed on the node's neighbor page)">MAC<span class="wg-sort-ind"></span></th>
+            <th class="wg-sortable" data-sort="ip" title="Mesh IP (br-mesh / canonical) on top; tunnel 172.* under it when encoded in a 00:00:… MAC">IP<span class="wg-sort-ind"></span></th>
             <th class="wg-sortable" data-sort="heard">Last heard<span class="wg-sort-ind"></span></th>
             <th class="wg-sortable" data-sort="status">Status<span class="wg-sort-ind"></span></th>
             <th class="wg-sortable" data-sort="rx">RX / TX<span class="wg-sort-ind"></span></th>
@@ -2877,6 +2881,7 @@
     if (key === "port") return Number(row.port) || 0;
     if (key === "address") return String(row.address || "").toLowerCase();
     if (key === "mac") return String(row.mac || "").toLowerCase();
+    if (key === "ip") return String(row.ip || row.tunnel_ip || "").toLowerCase();
     if (key === "client_type") return String(row.client_type || "").toLowerCase();
     if (key === "platform") return String(row.platform || "").toLowerCase();
     if (key === "established") return row.established ? 1 : 0;
@@ -2923,6 +2928,18 @@
     });
   }
 
+  function wgIpCellHtml(r) {
+    const mesh = r.ip || "";
+    const tun = r.tunnel_ip || "";
+    if (!mesh && !tun) return "—";
+    let html = "";
+    if (mesh) html += '<span class="wg-mesh-ip">' + escText(mesh) + "</span>";
+    if (tun && tun !== mesh) {
+      html += '<span class="wg-tunnel-ip" title="Tunnel assignment (from 00:00:… MAC)">' + escText(tun) + "</span>";
+    }
+    return html || "—";
+  }
+
   function wgTunnelRowHtml(r) {
     const heard = fmtHeard(r.last_handshake);
     const rxTx = fmtBytesMiB(r.rx_bytes) + " / " + fmtBytesMiB(r.tx_bytes);
@@ -2931,6 +2948,7 @@
     return "<tr>" +
       "<td>" + escText(r.name || "—") + "</td>" +
       '<td class="wg-mac">' + escText(r.mac || "—") + "</td>" +
+      '<td class="wg-ip">' + wgIpCellHtml(r) + "</td>" +
       '<td title="' + escAttr(heard.title) + '">' + escText(heard.text) + "</td>" +
       "<td>" + wgStatusHtml(r) + "</td>" +
       '<td title="Lifetime since iface/peer up">' + rxTx + "</td>" +
