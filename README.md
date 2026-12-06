@@ -4,7 +4,7 @@ Side-loaded AREDN APK that keeps Babel / LQM / arednlink metrics in RAM, exposes
 stateless JSON pull API for external historians, a public status page, and a
 live-config CLI.
 
-- Package: `babel-monitor-0.1.97-r0.apk`
+- Package: `babel-monitor-0.1.98-r0.apk`
 - Daemon: `babel-monitord`
 - CLI: `babel-monitor`
 - Status UI: `/babel-monitor/`
@@ -17,7 +17,7 @@ live-config CLI.
 ./build.sh
 ```
 
-APK lands in `dist/babel-monitor-0.1.97-r0.apk`.
+APK lands in `dist/babel-monitor-0.1.98-r0.apk`.
 
 ## Install on a node
 
@@ -30,10 +30,10 @@ From the work-area root (after configuring `install_package_remotely.conf`):
 Or copy the APK and:
 
 ```sh
-apk add --allow-untrusted /tmp/babel-monitor-0.1.97-r0.apk
+apk add --allow-untrusted /tmp/babel-monitor-0.1.98-r0.apk
 ```
 
-## Push API (api_version 17)
+## Push API (api_version 18)
 
 Vault-initiated enroll for babel-vault (cleartext HTTP only). **Multiple vaults** may register; each upserts by `vault_id` / `vault_name`.
 
@@ -46,7 +46,7 @@ Vault-initiated enroll for babel-vault (cleartext HTTP only). **Multiple vaults*
 | `?api=update-install` | Admin-only: download+install the track’s offered APK (same path as auto-update) |
 | `?api=setup` | Ring options + `auto_update` + `update_track`; `?auto_update=` / `?update_track=stable\|nightly` require admin `authV1` |
 
-Node POSTs sample/event batches to each vault’s `{callback_base}{ingest_path}`. On continuous failure a vault retries up to **30 minutes**, then that session is dropped until re-registered. Optional `babel_monitor_update` on register or ingest ACK may advertise independent **stable** and **nightly** APKs (vault can keep an older “good” stable while publishing a newer nightly). Each node’s UCI `update_track` (`stable` default, or `nightly`) selects which channel auto-update and the banner use. UCI `auto_update` (default off) installs automatically for that track (≤5 download attempts, sha256 check, push logs first). Vault-side contract: [`docs/babel-vault-update-api.md`](docs/babel-vault-update-api.md).
+Node POSTs sample/event batches to each vault’s `{callback_base}{ingest_path}` using **dense** schema-aligned int rows (`sample_encoding: "dense"`) plus a shared `labels[]` dictionary, optionally **gzip**-compressed (`Content-Encoding: gzip` when body ≥ `compress_min_bytes`). On continuous failure a vault retries up to **30 minutes**, then that session is dropped until re-registered. Optional `babel_monitor_update` on register or ingest ACK may advertise independent **stable** and **nightly** APKs. UCI `update_track` (`stable` default) and `auto_update` (default off) control APK updates. Contracts: [`docs/babel-vault-push-ingest.md`](docs/babel-vault-push-ingest.md), [`docs/babel-vault-update-api.md`](docs/babel-vault-update-api.md).
 
 ## On-node storage
 
@@ -107,7 +107,7 @@ Optional `compress=1|0|on|off` (default from UCI; gzip level 1 when body ≥ `co
 
 Gap-tolerant: HTTP 200 when the daemon is up; responses include `truncated`, `gap_before`, `next_seq`, `complete`, `boot_id`. No per-poller state on the node.
 
-`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **17**.
+`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **18**.
 
 ### Sample host / RF / link fields (schema 12)
 
@@ -162,6 +162,7 @@ Open `http://<node>/babel-monitor/` — live neighbors, KPIs, routing events, an
 .
   build.sh / tools/mkapk.py / README.md
   docs/babel-vault-update-api.md
+  docs/babel-vault-push-ingest.md
   tools/babel-monitor-poller
   src/
     etc/init.d/babel-monitor

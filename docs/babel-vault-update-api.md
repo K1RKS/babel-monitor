@@ -1,8 +1,10 @@
 # babel-vault ↔ babel-monitor update & multi-vault API
 
-Wire contract: **api_version 17** (babel-monitor package ≥ 0.1.97).
+Wire contract: **api_version 18** (babel-monitor package ≥ 0.1.98).
 
 Cleartext HTTP only (`http://…`). Same Bearer token as push ingest.
+
+**Ingest payload (dense samples + optional gzip):** see [`babel-vault-push-ingest.md`](babel-vault-push-ingest.md).
 
 ## Multi-vault push sessions
 
@@ -214,9 +216,11 @@ babel-monitor -auto-update on|off
 babel-monitor -update-track stable|nightly
 ```
 
-## Push batch notes (api_version 17)
+## Push batch notes (api_version 18)
 
-Node → vault ingest POST may include:
+Node → vault ingest POST uses **dense** sample rows (`sample_encoding: "dense"`) and may set `Content-Encoding: gzip`. Full layout: [`babel-vault-push-ingest.md`](babel-vault-push-ingest.md).
+
+Also may include:
 
 - `vault_id` / `vault_name`
 - `logs`: `null` or string array (syslog lines) when `include_logs` or a forced pre-update push

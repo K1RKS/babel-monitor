@@ -6,6 +6,7 @@
 import * as fs from "fs";
 import * as uloop from "uloop";
 import * as socket from "socket";
+import * as zlib from "zlib";
 import * as common from "babel_monitor.common";
 import * as storelib from "babel_monitor.store";
 import * as samplelib from "babel_monitor.sample";
@@ -443,10 +444,11 @@ function pushOneVault(vault, force_logs)
 
     samplelib.refreshIdentity(store);
     const limit = cfg.sync_limit;
-    const sr = storelib.syncSamples(store, rt.since_seq, limit);
+    const sr = storelib.syncDenseSamples(store, rt.since_seq, limit);
     let next_seq = rt.since_seq;
     if (length(sr.samples)) {
-        next_seq = sr.samples[length(sr.samples) - 1].seq;
+        const last = sr.samples[length(sr.samples) - 1];
+        next_seq = int(last[1]); /* dense row: index 1 = seq */
     }
     let events = [];
     let next_ev = rt.events_since_seq;
@@ -473,6 +475,8 @@ function pushOneVault(vault, force_logs)
         api_version: common.API_VERSION,
         schema_version: common.SCHEMA_VERSION,
         package_version: common.packageVersion(),
+        sample_encoding: "dense",
+        sample_width: sr.sample_width || common.SAMPLE_WIDTH,
         mac: store.identity.mac,
         node_id: store.identity.node_id,
         hostname: store.identity.hostname,
@@ -480,6 +484,7 @@ function pushOneVault(vault, force_logs)
         token: vault.token,
         vault_id: vault.vault_id,
         vault_name: vault.vault_name || "",
+        labels: sr.labels || [],
         samples: sr.samples,
         events: events,
         logs: logs,
@@ -487,6 +492,8 @@ function pushOneVault(vault, force_logs)
             ring_size: common.normalizeRingSize(cfg.ring_size),
             retention_s: cfg.sample_interval * store.sample_cap,
             sample_interval: cfg.sample_interval,
+            sample_encoding: "dense",
+            sample_width: sr.sample_width || common.SAMPLE_WIDTH,
             truncated: sr.truncated,
             gap_before: sr.gap_before,
             oldest_seq: sr.oldest_seq,
@@ -508,16 +515,29 @@ function pushOneVault(vault, force_logs)
     }
     catch (e) {
     }
-    fs.writefile(req, sprintf("%.J", body));
+
+    let payload = sprintf("%.J", body);
+    let encoding = "identity";
+    if (cfg.compress && length(payload) >= cfg.compress_min_bytes) {
+        try {
+            payload = zlib.deflate(payload, true, 1);
+            encoding = "gzip";
+        }
+        catch (e) {
+            encoding = "identity";
+            payload = sprintf("%.J", body);
+        }
+    }
+    fs.writefile(req, payload);
     rt.in_flight = true;
     rt.last_attempt_t = time();
 
     const helper = "/usr/share/babel_monitor/push-post.sh";
-    const sh = sprintf("/bin/sh %s '%s' '%s' '%s' '%s' '%s'",
+    const sh = sprintf("/bin/sh %s '%s' '%s' '%s' '%s' '%s' '%s'",
         helper,
         replace(url, /'/g, ""),
         replace(vault.token, /'/g, ""),
-        req, resp, codef);
+        req, resp, codef, encoding);
     const p = fs.popen(sh, "r");
     if (p) {
         p.read("all");

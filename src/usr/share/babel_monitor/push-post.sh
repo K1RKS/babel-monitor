@@ -1,20 +1,30 @@
 #!/bin/sh
 # POST a JSON file to babel-vault (cleartext HTTP). Args are never passed through a shell eval.
-# Usage: push-post.sh <url> <token> <request.json> <response.body> <exit.code>
+# Usage: push-post.sh <url> <token> <request.body> <response.body> <exit.code> [encoding]
+# encoding: identity (default) or gzip — when gzip, sends Content-Encoding: gzip
 set -eu
 URL=$1
 TOKEN=$2
 REQ=$3
 RESP=$4
 CODEF=$5
-# uclient-fetch writes body to -O; exit status to CODEF
+ENC=${6:-identity}
 set +e
 # AREDN uclient-fetch wants --header=, not -H
-uclient-fetch -q -T 8 -O "$RESP" \
-	--post-file="$REQ" \
-	--header="Content-Type: application/json" \
-	--header="Authorization: Bearer ${TOKEN}" \
-	"$URL"
+if [ "$ENC" = "gzip" ]; then
+	uclient-fetch -q -T 8 -O "$RESP" \
+		--post-file="$REQ" \
+		--header="Content-Type: application/json" \
+		--header="Content-Encoding: gzip" \
+		--header="Authorization: Bearer ${TOKEN}" \
+		"$URL"
+else
+	uclient-fetch -q -T 8 -O "$RESP" \
+		--post-file="$REQ" \
+		--header="Content-Type: application/json" \
+		--header="Authorization: Bearer ${TOKEN}" \
+		"$URL"
+fi
 rc=$?
 set -e
 printf '%s\n' "$rc" > "$CODEF"

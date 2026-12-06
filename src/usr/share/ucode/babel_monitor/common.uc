@@ -5,7 +5,7 @@ import * as math from "math";
 
 export function packageVersion()
 {
-    return "0.1.97-r0";
+    return "0.1.98-r0";
 };
 
 /**
@@ -13,7 +13,7 @@ export function packageVersion()
  * Bump when endpoints, query params, or response fields change in a way
  * that clients must adapt (independent of SCHEMA_VERSION / packageVersion).
  */
-export const API_VERSION = 17;
+export const API_VERSION = 18;
 /** Update channel: stable (default) or nightly. */
 export const UPDATE_TRACK_IDS = [ "stable", "nightly" ];
 /** Node push: continuous failure window before disarm (seconds). */

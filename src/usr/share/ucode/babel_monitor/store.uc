@@ -461,6 +461,63 @@ export function syncSamples(store, since_seq, limit)
     };
 };
 
+/**
+ * Sync samples as dense int rows (SAMPLE_WIDTH) for vault push.
+ * Label indices in RF/link/cost slots refer into the returned labels[].
+ */
+export function syncDenseSamples(store, since_seq, limit)
+{
+    const out = [];
+    const n = store.sample_count;
+    const width = common.SAMPLE_WIDTH;
+    if (n === 0) {
+        return {
+            samples: out,
+            labels: [],
+            sample_width: width,
+            truncated: since_seq > 0,
+            oldest_seq: 0,
+            newest_seq: 0,
+            gap_before: null
+        };
+    }
+
+    const start = (store.sample_head - n + store.sample_cap) % store.sample_cap;
+    let oldest_seq = 0;
+    let newest_seq = 0;
+    const b = store.buf;
+    for (let i = 0; i < n; i++) {
+        const slot = (start + i) % store.sample_cap;
+        const off = slotOff(slot);
+        const seq = int(b[off + 1]);
+        if (oldest_seq === 0) {
+            oldest_seq = seq;
+        }
+        newest_seq = seq;
+        if (seq > since_seq && length(out) < limit) {
+            const row = [];
+            for (let j = 0; j < width; j++) {
+                push(row, int(b[off + j]));
+            }
+            push(out, row);
+        }
+    }
+    const labels = [];
+    for (let i = 0; i < length(store.labels); i++) {
+        push(labels, store.labels[i]);
+    }
+    const truncated = since_seq > 0 && since_seq < oldest_seq - 1;
+    return {
+        samples: out,
+        labels: labels,
+        sample_width: width,
+        truncated: truncated,
+        oldest_seq: oldest_seq,
+        newest_seq: newest_seq,
+        gap_before: truncated ? { t: null, seq: oldest_seq } : null
+    };
+};
+
 export function syncEvents(store, since_seq, limit)
 {
     const out = [];
