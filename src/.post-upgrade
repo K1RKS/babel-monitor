@@ -3,7 +3,8 @@
 # (same OOM-avoidance as post-install: apk/GUI return before ring malloc).
 chmod 755 /usr/sbin/babel-monitord /usr/bin/babel-monitor /www/cgi-bin/babel-monitor /etc/init.d/babel-monitor 2>/dev/null || true
 chmod 755 /www/cgi-bin/apps/babel-monitor/user /www/cgi-bin/apps/babel-monitor/admin 2>/dev/null || true
-chmod 755 /usr/share/babel_monitor/defer-ring-apply.sh 2>/dev/null || true
+chmod 755 /usr/share/babel_monitor/defer-ring-apply.sh /usr/share/babel_monitor/push-post.sh 2>/dev/null || true
+chmod 600 /etc/config/babel-monitor 2>/dev/null || true
 chmod 644 /www/apps/babel-monitor/icon.svg /usr/share/babel_monitor/defer-ring.sh 2>/dev/null || true
 
 . /usr/share/babel_monitor/defer-ring.sh 2>/dev/null || true

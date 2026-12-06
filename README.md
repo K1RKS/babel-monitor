@@ -4,7 +4,7 @@ Side-loaded AREDN APK that keeps Babel / LQM / arednlink metrics in RAM, exposes
 stateless JSON pull API for external historians, a public status page, and a
 live-config CLI.
 
-- Package: `babel-monitor-0.1.91-r0.apk`
+- Package: `babel-monitor-0.1.94-r0.apk`
 - Daemon: `babel-monitord`
 - CLI: `babel-monitor`
 - Status UI: `/babel-monitor/`
@@ -17,7 +17,7 @@ live-config CLI.
 ./build.sh
 ```
 
-APK lands in `dist/babel-monitor-0.1.91-r0.apk`.
+APK lands in `dist/babel-monitor-0.1.94-r0.apk`.
 
 ## Install on a node
 
@@ -30,8 +30,20 @@ From the work-area root (after configuring `install_package_remotely.conf`):
 Or copy the APK and:
 
 ```sh
-apk add --allow-untrusted /tmp/babel-monitor-0.1.91-r0.apk
+apk add --allow-untrusted /tmp/babel-monitor-0.1.94-r0.apk
 ```
+
+## Push API (api_version 15)
+
+Vault-initiated enroll for babel-vault (cleartext HTTP only):
+
+| Query | Purpose |
+|------|---------|
+| `?api=push-register` | Arm push (POST JSON or query): `callback_base`, `token`, `mac`, optional `ingest_path` / `interval_s` / events/logs flags |
+| `?api=push-status` | Arming/retry state (token not echoed) |
+| `?api=push-clear` | Disarm push session |
+
+Node POSTs sample/event batches to `{callback_base}{ingest_path}`. On continuous failure it retries up to **30 minutes**, then stops until re-registered. Spec: babel-vault `docs/babel-monitor-push-api.md`.
 
 ## On-node storage
 
@@ -90,7 +102,7 @@ Optional `compress=1|0|on|off` (default from UCI; gzip level 1 when body ≥ `co
 
 Gap-tolerant: HTTP 200 when the daemon is up; responses include `truncated`, `gap_before`, `next_seq`, `complete`, `boot_id`. No per-poller state on the node.
 
-`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **14**.
+`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **15**.
 
 ### Sample host / RF / link fields (schema 12)
 

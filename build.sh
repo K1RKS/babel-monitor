@@ -11,6 +11,7 @@ chmod +x \
   src/www/cgi-bin/apps/babel-monitor/admin \
   src/etc/init.d/babel-monitor \
   src/usr/share/babel_monitor/defer-ring-apply.sh \
+  src/usr/share/babel_monitor/push-post.sh \
   src/.post-install \
   src/.post-upgrade \
   src/.pre-deinstall \
@@ -18,12 +19,12 @@ chmod +x \
   tools/babel-monitor-poller
 python3 tools/mkapk.py \
   -n babel-monitor \
-  -v 0.1.91 \
+  -v 0.1.94 \
   -r r0 \
   -a noarch \
   -d src \
   -o dist \
-  -D "AREDN Babel metrics: in-RAM rings, pull sync API, public status page, live-config CLI" \
+  -D "AREDN Babel metrics: in-RAM rings, pull/push sync API, public status page, live-config CLI" \
   -u "https://github.com/K1RKS/babel-monitor" \
   -l GPL-3.0-only \
   -m "K1RKS <noreply@localhost>"

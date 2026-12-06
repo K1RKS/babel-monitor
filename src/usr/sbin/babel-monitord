@@ -24,6 +24,264 @@ samplelib.refreshIdentity(store);
 
 let sample_timer = null;
 let peak_timer = null;
+let push_timer = null;
+let push_rt = {
+    in_flight: false,
+    last_attempt_t: 0,
+    last_success_t: 0,
+    last_error: "",
+    last_http_rc: null,
+    fail_window_start: 0,
+    since_seq: 0,
+    events_since_seq: 0,
+    stopped: false
+};
+
+function pushUrl()
+{
+    const base = trim(cfg.push_callback_base || "");
+    const path = trim(cfg.push_ingest_path || "/api/ingest/v1");
+    if (base === "") {
+        return "";
+    }
+    if (substr(path, 0, 1) === "/") {
+        return base + path;
+    }
+    return base + "/" + path;
+}
+
+function pushStatusObj()
+{
+    return {
+        armed: !!(cfg.push_enabled && cfg.push_callback_base && cfg.push_token && !push_rt.stopped),
+        stopped: push_rt.stopped,
+        callback_base: cfg.push_callback_base || "",
+        ingest_path: cfg.push_ingest_path || "/api/ingest/v1",
+        interval_s: cfg.push_interval_s || cfg.sample_interval,
+        include_events: !!cfg.push_include_events,
+        include_logs: !!cfg.push_include_logs,
+        vault_name: cfg.push_vault_name || "",
+        since_seq: push_rt.since_seq,
+        events_since_seq: push_rt.events_since_seq,
+        last_attempt_t: push_rt.last_attempt_t || null,
+        last_success_t: push_rt.last_success_t || null,
+        last_error: push_rt.last_error || "",
+        last_http_rc: push_rt.last_http_rc,
+        has_token: length(cfg.push_token || "") > 0
+    };
+}
+
+function validateHttpCallback(base)
+{
+    const b = trim(base || "");
+    if (b === "") {
+        return "callback_base required";
+    }
+    if (index(lc(b), "https://") === 0) {
+        return "https not allowed (AREDN cleartext HTTP only)";
+    }
+    if (index(lc(b), "http://") !== 0) {
+        return "callback_base must start with http://";
+    }
+    return null;
+}
+
+function schedulePush(ms)
+{
+    if (push_timer) {
+        push_timer.set(ms);
+    }
+    else {
+        push_timer = uloop.timer(ms, doPush);
+    }
+}
+
+function doPush()
+{
+    if (!cfg.push_enabled || push_rt.stopped || !cfg.push_callback_base || !cfg.push_token) {
+        schedulePush(5000);
+        return;
+    }
+    if (push_rt.in_flight) {
+        schedulePush(1000);
+        return;
+    }
+
+    const url = pushUrl();
+    if (url === "") {
+        schedulePush(5000);
+        return;
+    }
+
+    samplelib.refreshIdentity(store);
+    const limit = cfg.sync_limit;
+    const sr = storelib.syncSamples(store, push_rt.since_seq, limit);
+    let next_seq = push_rt.since_seq;
+    if (length(sr.samples)) {
+        next_seq = sr.samples[length(sr.samples) - 1].seq;
+    }
+    let events = [];
+    let next_ev = push_rt.events_since_seq;
+    if (cfg.push_include_events) {
+        const er = storelib.syncEvents(store, push_rt.events_since_seq, limit);
+        events = er.events || [];
+        if (length(events)) {
+            next_ev = events[length(events) - 1].seq;
+        }
+    }
+
+    /* Nothing new — idle wait */
+    if (!length(sr.samples) && !length(events)) {
+        schedulePush((cfg.push_interval_s || cfg.sample_interval) * 1000);
+        return;
+    }
+
+    const body = {
+        api_version: common.API_VERSION,
+        schema_version: common.SCHEMA_VERSION,
+        package_version: common.packageVersion(),
+        mac: store.identity.mac,
+        node_id: store.identity.node_id,
+        hostname: store.identity.hostname,
+        boot_id: store.boot_id,
+        token: cfg.push_token,
+        samples: sr.samples,
+        events: events,
+        logs: null,
+        meta: {
+            ring_size: common.normalizeRingSize(cfg.ring_size),
+            retention_s: cfg.sample_interval * store.sample_cap,
+            sample_interval: cfg.sample_interval,
+            truncated: sr.truncated,
+            gap_before: sr.gap_before,
+            oldest_seq: sr.oldest_seq,
+            newest_seq: sr.newest_seq
+        }
+    };
+
+    const req = "/tmp/babel-monitor-push-req.json";
+    const resp = "/tmp/babel-monitor-push-resp.body";
+    const codef = "/tmp/babel-monitor-push-resp.code";
+    try {
+        fs.unlink(resp);
+    }
+    catch (e) {
+    }
+    try {
+        fs.unlink(codef);
+    }
+    catch (e) {
+    }
+    fs.writefile(req, sprintf("%.J", body));
+    push_rt.in_flight = true;
+    push_rt.last_attempt_t = time();
+
+    const helper = "/usr/share/babel_monitor/push-post.sh";
+    /* Avoid shell metacharacters by requiring validated URL/token; still quote. */
+    const sh = sprintf("/bin/sh %s '%s' '%s' '%s' '%s' '%s'",
+        helper,
+        replace(url, /'/g, ""),
+        replace(cfg.push_token, /'/g, ""),
+        req, resp, codef);
+    const p = fs.popen(sh, "r");
+    if (p) {
+        p.read("all");
+        p.close();
+    }
+    push_rt.in_flight = false;
+
+    let rc = 1;
+    const rawc = fs.readfile(codef);
+    if (rawc != null && rawc !== "") {
+        rc = int(trim(rawc));
+    }
+    push_rt.last_http_rc = rc;
+
+    let ok = (rc === 0);
+    let ack_sample = null;
+    let ack_event = null;
+    if (ok) {
+        const raw = fs.readfile(resp);
+        if (raw != null && length(raw)) {
+            try {
+                const j = json(raw);
+                if (j && j.ok === false) {
+                    ok = false;
+                    push_rt.last_error = j.error || "vault rejected";
+                }
+                else if (j) {
+                    if (j.samples_ok === false) {
+                        /* keep previous sample cursor */
+                    }
+                    else if (j.ack_sample_seq != null) {
+                        ack_sample = int(j.ack_sample_seq);
+                    }
+                    else {
+                        ack_sample = next_seq;
+                    }
+                    if (cfg.push_include_events) {
+                        if (j.events_ok === false) {
+                            /* keep event cursor */
+                        }
+                        else if (j.ack_event_seq != null) {
+                            ack_event = int(j.ack_event_seq);
+                        }
+                        else {
+                            ack_event = next_ev;
+                        }
+                    }
+                }
+                else {
+                    ack_sample = next_seq;
+                    ack_event = next_ev;
+                }
+            }
+            catch (e) {
+                /* Non-JSON 200-equivalent (uclient-fetch rc 0): advance */
+                ack_sample = next_seq;
+                ack_event = next_ev;
+            }
+        }
+        else {
+            ack_sample = next_seq;
+            ack_event = next_ev;
+        }
+    }
+
+    if (ok) {
+        push_rt.last_success_t = time();
+        push_rt.last_error = "";
+        push_rt.fail_window_start = 0;
+        if (ack_sample != null) {
+            push_rt.since_seq = ack_sample;
+        }
+        if (ack_event != null) {
+            push_rt.events_since_seq = ack_event;
+        }
+        schedulePush((cfg.push_interval_s || cfg.sample_interval) * 1000);
+    }
+    else {
+        if (!push_rt.fail_window_start) {
+            push_rt.fail_window_start = time();
+        }
+        if (!push_rt.last_error) {
+            push_rt.last_error = sprintf("uclient-fetch rc=%d", rc);
+        }
+        const elapsed = time() - push_rt.fail_window_start;
+        if (elapsed >= common.PUSH_RETRY_MAX_S) {
+            push_rt.stopped = true;
+            cfg.push_enabled = false;
+            configlib.saveConfig(cfg);
+            push_rt.last_error = "stopped after 30m of push failures";
+            schedulePush(60000);
+        }
+        else {
+            /* short backoff while retrying */
+            schedulePush(5000);
+        }
+    }
+    gc();
+}
 
 function readDaemonRssKb()
 {
@@ -608,6 +866,121 @@ function handleRequest(line)
             status: metaObj()
         };
     }
+    if (cmd === "push-status") {
+        samplelib.refreshIdentity(store);
+        return {
+            ok: true,
+            api_version: common.API_VERSION,
+            schema_version: common.SCHEMA_VERSION,
+            package_version: common.packageVersion(),
+            mac: store.identity.mac,
+            node_id: store.identity.node_id,
+            hostname: store.identity.hostname,
+            boot_id: store.boot_id,
+            push: pushStatusObj()
+        };
+    }
+    if (cmd === "push-clear") {
+        cfg.push_enabled = false;
+        cfg.push_callback_base = "";
+        cfg.push_token = "";
+        cfg.push_vault_name = "";
+        push_rt.stopped = false;
+        push_rt.fail_window_start = 0;
+        push_rt.last_error = "";
+        configlib.saveConfig(cfg);
+        return { ok: true, push: pushStatusObj() };
+    }
+    if (cmd === "push-register") {
+        samplelib.refreshIdentity(store);
+        let callback_base = args.callback_base || "";
+        let ingest_path = args.ingest_path || "/api/ingest/v1";
+        let token = args.token || "";
+        let mac = args.mac || "";
+        if (args.callback_b64) {
+            try {
+                callback_base = b64dec(args.callback_b64) || callback_base;
+            }
+            catch (e) {
+            }
+        }
+        if (args.ingest_b64) {
+            try {
+                ingest_path = b64dec(args.ingest_b64) || ingest_path;
+            }
+            catch (e) {
+            }
+        }
+        if (args.token_b64) {
+            try {
+                token = b64dec(args.token_b64) || token;
+            }
+            catch (e) {
+            }
+        }
+        if (args.mac_b64) {
+            try {
+                mac = b64dec(args.mac_b64) || mac;
+            }
+            catch (e) {
+            }
+        }
+        const verr = validateHttpCallback(callback_base);
+        if (verr) {
+            return { ok: false, error: verr };
+        }
+        if (!length(token)) {
+            return { ok: false, error: "token required" };
+        }
+        if (!length(mac)) {
+            return { ok: false, error: "mac required" };
+        }
+        if (lc(mac) !== lc(store.identity.mac || "")) {
+            return {
+                ok: false,
+                error: "mac mismatch",
+                mac: store.identity.mac
+            };
+        }
+        const interval_s = common.clampInt(args.interval_s || cfg.sample_interval, 5, 300, cfg.sample_interval);
+        const include_events = args.include_events == null ? true : common.parseBool(args.include_events, true);
+        const include_logs = args.include_logs == null ? false : common.parseBool(args.include_logs, false);
+        let vault_name = args.vault_name || "";
+        if (args.vault_b64) {
+            try {
+                vault_name = b64dec(args.vault_b64) || vault_name;
+            }
+            catch (e) {
+            }
+        }
+
+        cfg.push_enabled = true;
+        cfg.push_callback_base = trim(callback_base);
+        cfg.push_ingest_path = trim(ingest_path) || "/api/ingest/v1";
+        cfg.push_token = token;
+        cfg.push_interval_s = interval_s;
+        cfg.push_include_events = include_events;
+        cfg.push_include_logs = include_logs;
+        cfg.push_vault_name = vault_name;
+        push_rt.stopped = false;
+        push_rt.fail_window_start = 0;
+        push_rt.last_error = "";
+        push_rt.since_seq = 0;
+        push_rt.events_since_seq = 0;
+        configlib.saveConfig(cfg);
+        schedulePush(200);
+        return {
+            ok: true,
+            api_version: common.API_VERSION,
+            schema_version: common.SCHEMA_VERSION,
+            package_version: common.packageVersion(),
+            mac: store.identity.mac,
+            node_id: store.identity.node_id,
+            hostname: store.identity.hostname,
+            boot_id: store.boot_id,
+            push: pushStatusObj()
+        };
+    }
     if (cmd === "set") {
         let changed = false;
         const prev_interval = cfg.sample_interval;
@@ -771,6 +1144,7 @@ function main()
     /* First sample after uloop is running so the control socket stays responsive */
     sample_timer = uloop.timer(0, doSample);
     peak_timer = uloop.timer(1000, doCpuPeak);
+    push_timer = uloop.timer(2000, doPush);
 
     uloop.run();
     return 0;
