@@ -25,49 +25,253 @@ samplelib.refreshIdentity(store);
 let sample_timer = null;
 let peak_timer = null;
 let push_timer = null;
-let push_rt = {
-    in_flight: false,
-    last_attempt_t: 0,
-    last_success_t: 0,
+let update_timer = null;
+/* vault_id → runtime push state */
+let vault_rt = {};
+/* vault_id → last_seen (push success or identified poll) */
+let vault_seen = {};
+/* vault_id → optional update offer from vault */
+let vault_offers = {};
+let update_state = {
+    status: "idle",
+    attempts: 0,
     last_error: "",
-    last_http_rc: null,
-    fail_window_start: 0,
-    since_seq: 0,
-    events_since_seq: 0,
-    stopped: false
+    target_version: "",
+    source_vault: "",
+    force: false,
+    logs_pushed: false
 };
 
-function pushUrl()
+function newVaultRt()
 {
-    const base = trim(cfg.push_callback_base || "");
-    const path = trim(cfg.push_ingest_path || "/api/ingest/v1");
-    if (base === "") {
+    return {
+        in_flight: false,
+        last_attempt_t: 0,
+        last_success_t: 0,
+        last_error: "",
+        last_http_rc: null,
+        fail_window_start: 0,
+        since_seq: 0,
+        events_since_seq: 0,
+        stopped: false,
+        next_due_t: 0
+    };
+}
+
+function ensureVaultRt(vault_id)
+{
+    if (!vault_rt[vault_id]) {
+        vault_rt[vault_id] = newVaultRt();
+    }
+    return vault_rt[vault_id];
+}
+
+function joinUrl(base, path)
+{
+    const b = trim(base || "");
+    const p = trim(path || "");
+    if (b === "") {
         return "";
     }
-    if (substr(path, 0, 1) === "/") {
-        return base + path;
+    if (p === "") {
+        return b;
     }
-    return base + "/" + path;
+    if (index(lc(p), "http://") === 0) {
+        return p;
+    }
+    if (substr(p, 0, 1) === "/") {
+        return b + p;
+    }
+    return b + "/" + p;
+}
+
+function pushUrl(vault)
+{
+    return joinUrl(vault.callback_base, vault.ingest_path || "/api/ingest/v1");
+}
+
+function vaultActiveWindow(vault)
+{
+    const iv = int(vault.interval_s || cfg.sample_interval || 10);
+    const w = 3 * iv;
+    return w > common.VAULT_ACTIVE_MIN_S ? w : common.VAULT_ACTIVE_MIN_S;
+}
+
+function touchVault(vault_id)
+{
+    const id = trim(vault_id || "");
+    if (!length(id)) {
+        return;
+    }
+    vault_seen[id] = time();
+}
+
+function parseUpdateOffer(obj)
+{
+    if (!obj) {
+        return null;
+    }
+    const u = obj.babel_monitor_update || obj.update || null;
+    if (!u) {
+        return null;
+    }
+    const version = trim(u.version || "");
+    const download_path = trim(u.download_path || u.url || "");
+    const sha256 = lc(trim(u.sha256 || ""));
+    if (!length(version) || !length(download_path) || !length(sha256)) {
+        return null;
+    }
+    if (!common.parsePackageVersion(version)) {
+        return null;
+    }
+    return {
+        version: version,
+        download_path: download_path,
+        sha256: sha256,
+        size: u.size != null ? int(u.size) : null
+    };
+}
+
+function setVaultOffer(vault_id, offer)
+{
+    const id = trim(vault_id || "");
+    if (!length(id) || !offer) {
+        return;
+    }
+    vault_offers[id] = offer;
+}
+
+function effectiveUpdateOffer()
+{
+    const current = common.packageVersion();
+    let best = null;
+    let best_vid = "";
+    const vaults = cfg.vaults || [];
+    for (let i = 0; i < length(vaults); i++) {
+        const v = vaults[i];
+        const offer = vault_offers[v.vault_id];
+        if (!offer) {
+            continue;
+        }
+        if (!common.isNewerPackageVersion(offer.version, current)) {
+            continue;
+        }
+        const rt = vault_rt[v.vault_id];
+        if (rt && rt.stopped) {
+            continue;
+        }
+        if (!best || common.comparePackageVersion(offer.version, best.version) > 0) {
+            best = offer;
+            best_vid = v.vault_id;
+        }
+    }
+    if (!best) {
+        return null;
+    }
+    return {
+        offer: best,
+        vault_id: best_vid
+    };
+}
+
+function updateStatusObj()
+{
+    const cur = common.packageVersion();
+    const eff = effectiveUpdateOffer();
+    const available = !!(eff && eff.offer);
+    return {
+        auto_update: !!cfg.auto_update,
+        current_version: cur,
+        available_version: available ? eff.offer.version : null,
+        available: available,
+        source_vault: available ? eff.vault_id : null,
+        sha256: available ? eff.offer.sha256 : null,
+        download_path: available ? eff.offer.download_path : null,
+        status: update_state.status || "idle",
+        attempts: update_state.attempts || 0,
+        last_error: update_state.last_error || ""
+    };
+}
+
+function vaultStatusObj(vault)
+{
+    const rt = ensureVaultRt(vault.vault_id);
+    const now = time();
+    const seen = vault_seen[vault.vault_id] || rt.last_success_t || 0;
+    const active = seen > 0 && (now - seen) <= vaultActiveWindow(vault);
+    const offer = vault_offers[vault.vault_id];
+    return {
+        vault_id: vault.vault_id,
+        vault_name: vault.vault_name || "",
+        armed: !!(length(vault.callback_base) && length(vault.token) && !rt.stopped),
+        stopped: !!rt.stopped,
+        active: active,
+        callback_base: vault.callback_base || "",
+        ingest_path: vault.ingest_path || "/api/ingest/v1",
+        interval_s: vault.interval_s || cfg.sample_interval,
+        include_events: !!vault.include_events,
+        include_logs: !!vault.include_logs,
+        since_seq: rt.since_seq,
+        events_since_seq: rt.events_since_seq,
+        last_attempt_t: rt.last_attempt_t || null,
+        last_success_t: rt.last_success_t || null,
+        last_seen_t: seen || null,
+        last_error: rt.last_error || "",
+        last_http_rc: rt.last_http_rc,
+        has_token: length(vault.token || "") > 0,
+        update_offer: offer ? {
+            version: offer.version,
+            download_path: offer.download_path,
+            sha256: offer.sha256,
+            size: offer.size
+        } : null
+    };
+}
+
+function activeVaultCount()
+{
+    let n = 0;
+    const vaults = cfg.vaults || [];
+    const now = time();
+    for (let i = 0; i < length(vaults); i++) {
+        const v = vaults[i];
+        const rt = vault_rt[v.vault_id];
+        const seen = vault_seen[v.vault_id] || (rt ? rt.last_success_t : 0) || 0;
+        if (seen > 0 && (now - seen) <= vaultActiveWindow(v)) {
+            n++;
+        }
+    }
+    /* Also count poll-only vaults that were touched but not in cfg.vaults */
+    for (let id in vault_seen) {
+        let in_cfg = false;
+        for (let i = 0; i < length(vaults); i++) {
+            if (vaults[i].vault_id === id) {
+                in_cfg = true;
+                break;
+            }
+        }
+        if (in_cfg) {
+            continue;
+        }
+        const seen = vault_seen[id];
+        if (seen > 0 && (now - seen) <= common.VAULT_ACTIVE_MIN_S * 3) {
+            n++;
+        }
+    }
+    return n;
 }
 
 function pushStatusObj()
 {
+    const list = [];
+    const vaults = cfg.vaults || [];
+    for (let i = 0; i < length(vaults); i++) {
+        push(list, vaultStatusObj(vaults[i]));
+    }
     return {
-        armed: !!(cfg.push_enabled && cfg.push_callback_base && cfg.push_token && !push_rt.stopped),
-        stopped: push_rt.stopped,
-        callback_base: cfg.push_callback_base || "",
-        ingest_path: cfg.push_ingest_path || "/api/ingest/v1",
-        interval_s: cfg.push_interval_s || cfg.sample_interval,
-        include_events: !!cfg.push_include_events,
-        include_logs: !!cfg.push_include_logs,
-        vault_name: cfg.push_vault_name || "",
-        since_seq: push_rt.since_seq,
-        events_since_seq: push_rt.events_since_seq,
-        last_attempt_t: push_rt.last_attempt_t || null,
-        last_success_t: push_rt.last_success_t || null,
-        last_error: push_rt.last_error || "",
-        last_http_rc: push_rt.last_http_rc,
-        has_token: length(cfg.push_token || "") > 0
+        vaults: list,
+        active_count: activeVaultCount(),
+        update: updateStatusObj()
     };
 }
 
@@ -96,44 +300,96 @@ function schedulePush(ms)
     }
 }
 
-function doPush()
+function scheduleUpdate(ms)
 {
-    if (!cfg.push_enabled || push_rt.stopped || !cfg.push_callback_base || !cfg.push_token) {
-        schedulePush(5000);
-        return;
+    if (update_timer) {
+        update_timer.set(ms);
     }
-    if (push_rt.in_flight) {
-        schedulePush(1000);
-        return;
+    else {
+        update_timer = uloop.timer(ms, doUpdateTick);
+    }
+}
+
+function syslogTailLines(limit)
+{
+    const n = common.clampInt(limit, 10, 500, 100);
+    const p = fs.popen(sprintf("/sbin/logread -l %d 2>/dev/null", n), "r");
+    if (!p) {
+        return [];
+    }
+    const raw = p.read("all");
+    p.close();
+    if (raw == null || raw === "") {
+        return [];
+    }
+    const lines = split(replace(`${raw}`, /\r/g, ""), "\n");
+    const out = [];
+    for (let i = 0; i < length(lines); i++) {
+        if (length(trim(lines[i]))) {
+            push(out, lines[i]);
+        }
+    }
+    return out;
+}
+
+function logMonitor(msg)
+{
+    const line = sprintf("babel-monitord: %s", msg);
+    print(line + "\n");
+    const p = fs.popen(sprintf("/usr/bin/logger -t babel-monitord '%s'",
+        replace(msg, /'/g, "")), "r");
+    if (p) {
+        p.read("all");
+        p.close();
+    }
+}
+
+/**
+ * Push one vault. force_logs: include syslog even if vault.include_logs is off
+ * and send even when there are no new samples/events.
+ * Returns true on HTTP OK.
+ */
+function pushOneVault(vault, force_logs)
+{
+    const rt = ensureVaultRt(vault.vault_id);
+    if (rt.stopped || !length(vault.callback_base) || !length(vault.token)) {
+        return false;
+    }
+    if (rt.in_flight) {
+        return false;
     }
 
-    const url = pushUrl();
+    const url = pushUrl(vault);
     if (url === "") {
-        schedulePush(5000);
-        return;
+        return false;
     }
 
     samplelib.refreshIdentity(store);
     const limit = cfg.sync_limit;
-    const sr = storelib.syncSamples(store, push_rt.since_seq, limit);
-    let next_seq = push_rt.since_seq;
+    const sr = storelib.syncSamples(store, rt.since_seq, limit);
+    let next_seq = rt.since_seq;
     if (length(sr.samples)) {
         next_seq = sr.samples[length(sr.samples) - 1].seq;
     }
     let events = [];
-    let next_ev = push_rt.events_since_seq;
-    if (cfg.push_include_events) {
-        const er = storelib.syncEvents(store, push_rt.events_since_seq, limit);
+    let next_ev = rt.events_since_seq;
+    if (vault.include_events) {
+        const er = storelib.syncEvents(store, rt.events_since_seq, limit);
         events = er.events || [];
         if (length(events)) {
             next_ev = events[length(events) - 1].seq;
         }
     }
 
-    /* Nothing new — idle wait */
-    if (!length(sr.samples) && !length(events)) {
-        schedulePush((cfg.push_interval_s || cfg.sample_interval) * 1000);
-        return;
+    let logs = null;
+    if (force_logs || vault.include_logs) {
+        logs = syslogTailLines(200);
+    }
+
+    if (!force_logs && !length(sr.samples) && !length(events)
+        && (!logs || !length(logs))) {
+        rt.next_due_t = time() + (vault.interval_s || cfg.sample_interval);
+        return true;
     }
 
     const body = {
@@ -144,10 +400,12 @@ function doPush()
         node_id: store.identity.node_id,
         hostname: store.identity.hostname,
         boot_id: store.boot_id,
-        token: cfg.push_token,
+        token: vault.token,
+        vault_id: vault.vault_id,
+        vault_name: vault.vault_name || "",
         samples: sr.samples,
         events: events,
-        logs: null,
+        logs: logs,
         meta: {
             ring_size: common.normalizeRingSize(cfg.ring_size),
             retention_s: cfg.sample_interval * store.sample_cap,
@@ -159,9 +417,10 @@ function doPush()
         }
     };
 
-    const req = "/tmp/babel-monitor-push-req.json";
-    const resp = "/tmp/babel-monitor-push-resp.body";
-    const codef = "/tmp/babel-monitor-push-resp.code";
+    const safe_id = replace(vault.vault_id, /[^a-zA-Z0-9._-]/g, "_");
+    const req = sprintf("/tmp/babel-monitor-push-%s-req.json", safe_id);
+    const resp = sprintf("/tmp/babel-monitor-push-%s-resp.body", safe_id);
+    const codef = sprintf("/tmp/babel-monitor-push-%s-resp.code", safe_id);
     try {
         fs.unlink(resp);
     }
@@ -173,29 +432,28 @@ function doPush()
     catch (e) {
     }
     fs.writefile(req, sprintf("%.J", body));
-    push_rt.in_flight = true;
-    push_rt.last_attempt_t = time();
+    rt.in_flight = true;
+    rt.last_attempt_t = time();
 
     const helper = "/usr/share/babel_monitor/push-post.sh";
-    /* Avoid shell metacharacters by requiring validated URL/token; still quote. */
     const sh = sprintf("/bin/sh %s '%s' '%s' '%s' '%s' '%s'",
         helper,
         replace(url, /'/g, ""),
-        replace(cfg.push_token, /'/g, ""),
+        replace(vault.token, /'/g, ""),
         req, resp, codef);
     const p = fs.popen(sh, "r");
     if (p) {
         p.read("all");
         p.close();
     }
-    push_rt.in_flight = false;
+    rt.in_flight = false;
 
     let rc = 1;
     const rawc = fs.readfile(codef);
     if (rawc != null && rawc !== "") {
         rc = int(trim(rawc));
     }
-    push_rt.last_http_rc = rc;
+    rt.last_http_rc = rc;
 
     let ok = (rc === 0);
     let ack_sample = null;
@@ -207,80 +465,338 @@ function doPush()
                 const j = json(raw);
                 if (j && j.ok === false) {
                     ok = false;
-                    push_rt.last_error = j.error || "vault rejected";
+                    rt.last_error = j.error || "vault rejected";
                 }
                 else if (j) {
+                    const offer = parseUpdateOffer(j);
+                    if (offer) {
+                        setVaultOffer(vault.vault_id, offer);
+                    }
                     if (j.samples_ok === false) {
                         /* keep previous sample cursor */
                     }
                     else if (j.ack_sample_seq != null) {
                         ack_sample = int(j.ack_sample_seq);
                     }
-                    else {
+                    else if (length(sr.samples)) {
                         ack_sample = next_seq;
                     }
-                    if (cfg.push_include_events) {
+                    if (vault.include_events) {
                         if (j.events_ok === false) {
                             /* keep event cursor */
                         }
                         else if (j.ack_event_seq != null) {
                             ack_event = int(j.ack_event_seq);
                         }
-                        else {
+                        else if (length(events)) {
                             ack_event = next_ev;
                         }
                     }
                 }
-                else {
+                else if (length(sr.samples) || length(events)) {
                     ack_sample = next_seq;
                     ack_event = next_ev;
                 }
             }
             catch (e) {
-                /* Non-JSON 200-equivalent (uclient-fetch rc 0): advance */
-                ack_sample = next_seq;
-                ack_event = next_ev;
+                if (length(sr.samples) || length(events)) {
+                    ack_sample = next_seq;
+                    ack_event = next_ev;
+                }
             }
         }
-        else {
+        else if (length(sr.samples) || length(events)) {
             ack_sample = next_seq;
             ack_event = next_ev;
         }
     }
 
     if (ok) {
-        push_rt.last_success_t = time();
-        push_rt.last_error = "";
-        push_rt.fail_window_start = 0;
+        rt.last_success_t = time();
+        rt.last_error = "";
+        rt.fail_window_start = 0;
+        touchVault(vault.vault_id);
         if (ack_sample != null) {
-            push_rt.since_seq = ack_sample;
+            rt.since_seq = ack_sample;
         }
         if (ack_event != null) {
-            push_rt.events_since_seq = ack_event;
+            rt.events_since_seq = ack_event;
         }
-        schedulePush((cfg.push_interval_s || cfg.sample_interval) * 1000);
+        rt.next_due_t = time() + (vault.interval_s || cfg.sample_interval);
+        return true;
+    }
+
+    if (!rt.fail_window_start) {
+        rt.fail_window_start = time();
+    }
+    if (!rt.last_error) {
+        rt.last_error = sprintf("uclient-fetch rc=%d", rc);
+    }
+    const elapsed = time() - rt.fail_window_start;
+    if (elapsed >= common.PUSH_RETRY_MAX_S) {
+        rt.stopped = true;
+        rt.last_error = "stopped after 30m of push failures";
+        logMonitor(sprintf("vault %s stopped after 30m of push failures", vault.vault_id));
+        /* Drop from persisted sessions */
+        configlib.removeVault(cfg, vault.vault_id);
+        configlib.saveConfig(cfg);
+        delete vault_rt[vault.vault_id];
+        delete vault_offers[vault.vault_id];
     }
     else {
-        if (!push_rt.fail_window_start) {
-            push_rt.fail_window_start = time();
+        rt.next_due_t = time() + 5;
+    }
+    return false;
+}
+
+/* ucode resolves free names at function-definition time — callees must
+ * appear above callers that invoke them by name (uloop callbacks from
+ * main() are fine because main runs after all defs). */
+function beginUpdate(force)
+{
+    const eff = effectiveUpdateOffer();
+    if (!eff) {
+        return { ok: false, error: "no update available" };
+    }
+    if (update_state.status === "downloading" || update_state.status === "installing"
+        || update_state.status === "pending") {
+        return { ok: true, status: update_state.status };
+    }
+    if (!force && update_state.attempts >= common.UPDATE_MAX_ATTEMPTS
+        && update_state.target_version === eff.offer.version) {
+        return { ok: false, error: "max attempts reached for this version" };
+    }
+    if (force) {
+        update_state.attempts = 0;
+        update_state.last_error = "";
+    }
+    update_state.force = !!force;
+    update_state.target_version = eff.offer.version;
+    update_state.source_vault = eff.vault_id;
+    update_state.logs_pushed = false;
+    update_state.status = "pending";
+    logMonitor(sprintf("update %s from vault %s starting (auto=%s)",
+        eff.offer.version, eff.vault_id, cfg.auto_update ? "on" : "off"));
+    scheduleUpdate(200);
+    return { ok: true, status: "pending", version: eff.offer.version };
+}
+
+function maybeStartAutoUpdate()
+{
+    if (!cfg.auto_update) {
+        return;
+    }
+    const eff = effectiveUpdateOffer();
+    if (!eff) {
+        return;
+    }
+    /* Resume only when a newer version appears after a hard failure */
+    if (update_state.status === "failed"
+        && common.isNewerPackageVersion(eff.offer.version, update_state.target_version || "0.0.0-r0")) {
+        update_state.attempts = 0;
+        update_state.last_error = "";
+        update_state.status = "idle";
+        update_state.target_version = "";
+    }
+    if (update_state.status !== "idle") {
+        return;
+    }
+    beginUpdate(false);
+}
+
+function doPush()
+{
+    const vaults = cfg.vaults || [];
+    const now = time();
+    let next_ms = 5000;
+    for (let i = 0; i < length(vaults); i++) {
+        const v = vaults[i];
+        const rt = ensureVaultRt(v.vault_id);
+        if (rt.stopped) {
+            continue;
         }
-        if (!push_rt.last_error) {
-            push_rt.last_error = sprintf("uclient-fetch rc=%d", rc);
+        if (rt.next_due_t && now < rt.next_due_t) {
+            const wait = (rt.next_due_t - now) * 1000;
+            if (wait < next_ms) {
+                next_ms = wait < 500 ? 500 : wait;
+            }
+            continue;
         }
-        const elapsed = time() - push_rt.fail_window_start;
-        if (elapsed >= common.PUSH_RETRY_MAX_S) {
-            push_rt.stopped = true;
-            cfg.push_enabled = false;
-            configlib.saveConfig(cfg);
-            push_rt.last_error = "stopped after 30m of push failures";
-            schedulePush(60000);
-        }
-        else {
-            /* short backoff while retrying */
-            schedulePush(5000);
+        pushOneVault(v, false);
+        const wait2 = ((rt.next_due_t || (now + (v.interval_s || cfg.sample_interval))) - time()) * 1000;
+        if (wait2 < next_ms) {
+            next_ms = wait2 < 500 ? 500 : wait2;
         }
     }
+    /* Kick auto-update if configured */
+    maybeStartAutoUpdate();
+    schedulePush(next_ms);
     gc();
+}
+
+function fileSha256(path)
+{
+    const p = fs.popen(sprintf("sha256sum '%s' 2>/dev/null", replace(path, /'/g, "")), "r");
+    if (!p) {
+        return null;
+    }
+    const raw = trim(p.read("all") || "");
+    p.close();
+    const m = match(raw, /^([0-9a-fA-F]{64})/);
+    return m ? lc(m[1]) : null;
+}
+
+function downloadApk(vault, offer)
+{
+    const path = trim(offer.download_path || "");
+    let url = "";
+    if (index(lc(path), "http://") === 0) {
+        const abs_err = validateHttpCallback(path);
+        if (abs_err) {
+            return { ok: false, error: abs_err };
+        }
+        url = path;
+    }
+    else {
+        const verr = validateHttpCallback(vault.callback_base);
+        if (verr) {
+            return { ok: false, error: verr };
+        }
+        url = joinUrl(vault.callback_base, path);
+    }
+    if (url === "") {
+        return { ok: false, error: "empty download url" };
+    }
+
+    const out = "/tmp/babel-monitor-update.apk";
+    const codef = "/tmp/babel-monitor-update.code";
+    try {
+        fs.unlink(out);
+    }
+    catch (e) {
+    }
+    try {
+        fs.unlink(codef);
+    }
+    catch (e) {
+    }
+
+    const helper = "/usr/share/babel_monitor/fetch-apk.sh";
+    const sh = sprintf("/bin/sh %s '%s' '%s' '%s' '%s'",
+        helper,
+        replace(url, /'/g, ""),
+        replace(vault.token, /'/g, ""),
+        out, codef);
+    const p = fs.popen(sh, "r");
+    if (p) {
+        p.read("all");
+        p.close();
+    }
+    let rc = 1;
+    const rawc = fs.readfile(codef);
+    if (rawc != null && rawc !== "") {
+        rc = int(trim(rawc));
+    }
+    if (rc !== 0) {
+        return { ok: false, error: sprintf("download rc=%d", rc) };
+    }
+    const st = fs.stat(out);
+    if (!st || !st.size) {
+        return { ok: false, error: "download empty" };
+    }
+    if (offer.size != null && int(offer.size) > 0 && int(st.size) !== int(offer.size)) {
+        return { ok: false, error: sprintf("size mismatch got=%d want=%d", st.size, offer.size) };
+    }
+    const dig = fileSha256(out);
+    if (!dig) {
+        return { ok: false, error: "sha256 unavailable" };
+    }
+    if (dig !== lc(offer.sha256)) {
+        return { ok: false, error: "sha256 mismatch" };
+    }
+    return { ok: true, path: out };
+}
+
+function installApk(path)
+{
+    const sh = sprintf(
+        "setsid /bin/sh -c 'apk add --allow-untrusted %s >/tmp/babel-monitor-update-apk.log 2>&1; " +
+        "echo $? >/tmp/babel-monitor-update-apk.rc' </dev/null >/dev/null 2>&1 &",
+        replace(path, /'/g, "'\"'\"'")
+    );
+    const p = fs.popen(sh, "r");
+    if (p) {
+        p.read("all");
+        p.close();
+    }
+    return true;
+}
+
+function doUpdateTick()
+{
+    const st = update_state.status;
+    if (st !== "pending" && st !== "downloading") {
+        return;
+    }
+
+    const eff = effectiveUpdateOffer();
+    if (!eff || eff.offer.version !== update_state.target_version) {
+        /* Prefer newer offer mid-flight */
+        if (eff && common.isNewerPackageVersion(eff.offer.version, update_state.target_version || "0.0.0-r0")) {
+            update_state.target_version = eff.offer.version;
+            update_state.source_vault = eff.vault_id;
+            update_state.attempts = 0;
+            update_state.logs_pushed = false;
+            update_state.last_error = "";
+        }
+        else if (!eff) {
+            update_state.status = "idle";
+            update_state.last_error = "offer disappeared";
+            return;
+        }
+    }
+
+    const vault = configlib.findVault(cfg, update_state.source_vault);
+    if (!vault) {
+        update_state.status = "failed";
+        update_state.last_error = "source vault gone";
+        logMonitor("update failed: source vault gone");
+        return;
+    }
+
+    if (!update_state.logs_pushed) {
+        logMonitor(sprintf("update: pushing logs to vault %s before download", vault.vault_id));
+        pushOneVault(vault, true);
+        update_state.logs_pushed = true;
+    }
+
+    update_state.status = "downloading";
+    update_state.attempts = int(update_state.attempts) + 1;
+    logMonitor(sprintf("update: download attempt %d/%d version %s",
+        update_state.attempts, common.UPDATE_MAX_ATTEMPTS, update_state.target_version));
+
+    const offer = vault_offers[vault.vault_id];
+    const dl = downloadApk(vault, offer || eff.offer);
+    if (!dl.ok) {
+        update_state.last_error = dl.error || "download failed";
+        logMonitor(sprintf("update: attempt %d failed: %s", update_state.attempts, update_state.last_error));
+        if (update_state.attempts >= common.UPDATE_MAX_ATTEMPTS) {
+            update_state.status = "failed";
+            logMonitor(sprintf("update: giving up on %s after %d attempts",
+                update_state.target_version, update_state.attempts));
+            return;
+        }
+        update_state.status = "pending";
+        scheduleUpdate(5000);
+        return;
+    }
+
+    update_state.status = "installing";
+    logMonitor(sprintf("update: checksum ok, installing %s", update_state.target_version));
+    installApk(dl.path);
+    update_state.status = "done";
+    update_state.last_error = "";
+    logMonitor(sprintf("update: apk install scheduled for %s", update_state.target_version));
 }
 
 function readDaemonRssKb()
@@ -660,6 +1176,7 @@ function ringOptionsPayload()
         mem_available_kb: avail_kb,
         buffer_bytes: cur_bytes,
         effective_free_bytes: effective_bytes,
+        auto_update: cfg.auto_update ? "on" : "off",
         options: options
     };
 }
@@ -695,7 +1212,10 @@ function metaObj()
         compress_min_bytes: cfg.compress_min_bytes,
         rss_estimate_bytes: storelib.estimateBytes(store),
         buffer_bytes: common.ringBufferBytes(cfg.ring_size),
-        daemon_rss_kb: readDaemonRssKb()
+        daemon_rss_kb: readDaemonRssKb(),
+        auto_update: cfg.auto_update ? "on" : "off",
+        vaults_active: activeVaultCount(),
+        update: updateStatusObj()
     };
 }
 
@@ -861,7 +1381,8 @@ function handleRequest(line)
                 compress: cfg.compress ? "on" : "off",
                 sync_limit: cfg.sync_limit,
                 compress_min_bytes: cfg.compress_min_bytes,
-                ring_size: common.normalizeRingSize(cfg.ring_size)
+                ring_size: common.normalizeRingSize(cfg.ring_size),
+                auto_update: cfg.auto_update ? "on" : "off"
             },
             status: metaObj()
         };
@@ -880,14 +1401,75 @@ function handleRequest(line)
             push: pushStatusObj()
         };
     }
+    if (cmd === "touch-vault") {
+        let vault_id = args.vault_id || "";
+        let vault_name = args.vault_name || "";
+        if (args.vault_b64) {
+            try {
+                vault_name = b64dec(args.vault_b64) || vault_name;
+            }
+            catch (e) {
+            }
+        }
+        if (args.id_b64) {
+            try {
+                vault_id = b64dec(args.id_b64) || vault_id;
+            }
+            catch (e) {
+            }
+        }
+        const id = trim(vault_id) || configlib.makeVaultId(vault_name, "");
+        if (!length(id)) {
+            return { ok: false, error: "vault_id or vault_name required" };
+        }
+        touchVault(id);
+        /* Ensure poll-only vaults appear in active count */
+        if (!configlib.findVault(cfg, id) && length(trim(vault_name))) {
+            vault_seen[id] = time();
+        }
+        return { ok: true, vault_id: id, vaults_active: activeVaultCount() };
+    }
+    if (cmd === "update-install") {
+        const r = beginUpdate(true);
+        return {
+            ok: !!r.ok,
+            error: r.error || null,
+            update: updateStatusObj()
+        };
+    }
+    if (cmd === "update-status") {
+        return { ok: true, update: updateStatusObj() };
+    }
     if (cmd === "push-clear") {
-        cfg.push_enabled = false;
-        cfg.push_callback_base = "";
-        cfg.push_token = "";
-        cfg.push_vault_name = "";
-        push_rt.stopped = false;
-        push_rt.fail_window_start = 0;
-        push_rt.last_error = "";
+        let vault_id = args.vault_id || "";
+        let vault_name = args.vault_name || "";
+        if (args.vault_b64) {
+            try {
+                vault_name = b64dec(args.vault_b64) || vault_name;
+            }
+            catch (e) {
+            }
+        }
+        if (args.id_b64) {
+            try {
+                vault_id = b64dec(args.id_b64) || vault_id;
+            }
+            catch (e) {
+            }
+        }
+        const id = trim(vault_id) || (length(trim(vault_name)) ? configlib.makeVaultId(vault_name, "") : "");
+        if (length(id)) {
+            configlib.removeVault(cfg, id);
+            delete vault_rt[id];
+            delete vault_offers[id];
+            delete vault_seen[id];
+        }
+        else {
+            cfg.vaults = [];
+            vault_rt = {};
+            vault_offers = {};
+            vault_seen = {};
+        }
         configlib.saveConfig(cfg);
         return { ok: true, push: pushStatusObj() };
     }
@@ -946,6 +1528,7 @@ function handleRequest(line)
         const include_events = args.include_events == null ? true : common.parseBool(args.include_events, true);
         const include_logs = args.include_logs == null ? false : common.parseBool(args.include_logs, false);
         let vault_name = args.vault_name || "";
+        let vault_id = args.vault_id || "";
         if (args.vault_b64) {
             try {
                 vault_name = b64dec(args.vault_b64) || vault_name;
@@ -953,22 +1536,54 @@ function handleRequest(line)
             catch (e) {
             }
         }
+        if (args.id_b64) {
+            try {
+                vault_id = b64dec(args.id_b64) || vault_id;
+            }
+            catch (e) {
+            }
+        }
+        if (!length(trim(vault_id))) {
+            vault_id = configlib.makeVaultId(vault_name, callback_base);
+        }
 
-        cfg.push_enabled = true;
-        cfg.push_callback_base = trim(callback_base);
-        cfg.push_ingest_path = trim(ingest_path) || "/api/ingest/v1";
-        cfg.push_token = token;
-        cfg.push_interval_s = interval_s;
-        cfg.push_include_events = include_events;
-        cfg.push_include_logs = include_logs;
-        cfg.push_vault_name = vault_name;
-        push_rt.stopped = false;
-        push_rt.fail_window_start = 0;
-        push_rt.last_error = "";
-        push_rt.since_seq = 0;
-        push_rt.events_since_seq = 0;
+        const vault = configlib.upsertVault(cfg, {
+            vault_id: vault_id,
+            vault_name: vault_name,
+            callback_base: trim(callback_base),
+            ingest_path: trim(ingest_path) || "/api/ingest/v1",
+            token: token,
+            interval_s: interval_s,
+            include_events: include_events,
+            include_logs: include_logs
+        });
+        const rt = ensureVaultRt(vault.vault_id);
+        rt.stopped = false;
+        rt.fail_window_start = 0;
+        rt.last_error = "";
+        rt.since_seq = 0;
+        rt.events_since_seq = 0;
+        rt.next_due_t = 0;
+        touchVault(vault.vault_id);
+
+        /* Optional update offer encoded as b64 JSON */
+        if (args.offer_b64) {
+            try {
+                const raw = b64dec(args.offer_b64);
+                if (raw) {
+                    const offer = parseUpdateOffer(json(raw));
+                    if (offer) {
+                        setVaultOffer(vault.vault_id, offer);
+                    }
+                }
+            }
+            catch (e) {
+            }
+        }
+
         configlib.saveConfig(cfg);
         schedulePush(200);
+        maybeStartAutoUpdate();
         return {
             ok: true,
             api_version: common.API_VERSION,
@@ -978,6 +1593,7 @@ function handleRequest(line)
             node_id: store.identity.node_id,
             hostname: store.identity.hostname,
             boot_id: store.boot_id,
+            vault_id: vault.vault_id,
             push: pushStatusObj()
         };
     }
@@ -1014,6 +1630,7 @@ function handleRequest(line)
         if (sample_timer && cfg.sample_interval !== prev_interval) {
             sample_timer.set(cfg.sample_interval * 1000);
         }
+        maybeStartAutoUpdate();
         return {
             ok: true,
             settings: {
@@ -1022,9 +1639,11 @@ function handleRequest(line)
                 compress: cfg.compress ? "on" : "off",
                 sync_limit: cfg.sync_limit,
                 compress_min_bytes: cfg.compress_min_bytes,
-                ring_size: common.normalizeRingSize(cfg.ring_size)
+                ring_size: common.normalizeRingSize(cfg.ring_size),
+                auto_update: cfg.auto_update ? "on" : "off"
             },
-            ring: ringOptionsPayload()
+            ring: ringOptionsPayload(),
+            update: updateStatusObj()
         };
     }
     return { error: sprintf("unknown cmd: %s", cmd) };
@@ -1138,13 +1757,19 @@ function main()
         }
     }, uloop.ULOOP_READ);
 
-    print(sprintf("babel-monitord %s boot_id=%s interval=%d\n",
-        common.packageVersion(), store.boot_id, cfg.sample_interval));
+    print(sprintf("babel-monitord %s boot_id=%s interval=%d vaults=%d\n",
+        common.packageVersion(), store.boot_id, cfg.sample_interval, length(cfg.vaults || [])));
+
+    const vaults0 = cfg.vaults || [];
+    for (let i = 0; i < length(vaults0); i++) {
+        ensureVaultRt(vaults0[i].vault_id);
+    }
 
     /* First sample after uloop is running so the control socket stays responsive */
     sample_timer = uloop.timer(0, doSample);
     peak_timer = uloop.timer(1000, doCpuPeak);
     push_timer = uloop.timer(2000, doPush);
+    update_timer = uloop.timer(3000, doUpdateTick);
 
     uloop.run();
     return 0;

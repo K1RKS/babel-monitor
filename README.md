@@ -4,7 +4,7 @@ Side-loaded AREDN APK that keeps Babel / LQM / arednlink metrics in RAM, exposes
 stateless JSON pull API for external historians, a public status page, and a
 live-config CLI.
 
-- Package: `babel-monitor-0.1.94-r0.apk`
+- Package: `babel-monitor-0.1.96-r0.apk`
 - Daemon: `babel-monitord`
 - CLI: `babel-monitor`
 - Status UI: `/babel-monitor/`
@@ -17,7 +17,7 @@ live-config CLI.
 ./build.sh
 ```
 
-APK lands in `dist/babel-monitor-0.1.94-r0.apk`.
+APK lands in `dist/babel-monitor-0.1.96-r0.apk`.
 
 ## Install on a node
 
@@ -30,20 +30,23 @@ From the work-area root (after configuring `install_package_remotely.conf`):
 Or copy the APK and:
 
 ```sh
-apk add --allow-untrusted /tmp/babel-monitor-0.1.94-r0.apk
+apk add --allow-untrusted /tmp/babel-monitor-0.1.96-r0.apk
 ```
 
-## Push API (api_version 15)
+## Push API (api_version 16)
 
-Vault-initiated enroll for babel-vault (cleartext HTTP only):
+Vault-initiated enroll for babel-vault (cleartext HTTP only). **Multiple vaults** may register; each upserts by `vault_id` / `vault_name`.
 
 | Query | Purpose |
 |------|---------|
-| `?api=push-register` | Arm push (POST JSON or query): `callback_base`, `token`, `mac`, optional `ingest_path` / `interval_s` / events/logs flags |
-| `?api=push-status` | Arming/retry state (token not echoed) |
-| `?api=push-clear` | Disarm push session |
+| `?api=push-register` | Upsert one vault (POST JSON or query): `callback_base`, `token`, `mac`, optional `vault_id` / `vault_name` / `ingest_path` / `interval_s` / events/logs flags / `babel_monitor_update` |
+| `?api=push-status` | Per-vault arming/retry state + `active_count` + update offer summary (token not echoed) |
+| `?api=push-clear` | Disarm one vault (`vault_id` / `vault_name`) or all |
+| `?api=update-status` | Current APK update offer / install state |
+| `?api=update-install` | Admin-only: download+install the offered APK (same path as auto-update) |
+| `?api=setup` | Ring options + `auto_update`; `?auto_update=on\|off` requires admin `authV1` |
 
-Node POSTs sample/event batches to `{callback_base}{ingest_path}`. On continuous failure it retries up to **30 minutes**, then stops until re-registered. Spec: babel-vault `docs/babel-monitor-push-api.md`.
+Node POSTs sample/event batches to each vault’s `{callback_base}{ingest_path}`. On continuous failure a vault retries up to **30 minutes**, then that session is dropped until re-registered. Optional `babel_monitor_update` on register or ingest ACK advertises an APK; the monitor keeps the **highest** version across vaults. UCI `auto_update` (default off) installs automatically (≤5 download attempts, sha256 check, push logs first). Vault-side contract: [`docs/babel-vault-update-api.md`](docs/babel-vault-update-api.md).
 
 ## On-node storage
 
@@ -77,6 +80,7 @@ babel-monitor -ring-size 1h    # resize sample ring (clears history)
 | `-sync-limit` | `sync_limit` | 500 |
 | `-compress-min` | `compress_min_bytes` | 1024 |
 | `-ring-size` | `ring_size` | set at install from free RAM (`none`/`5m`/`30m`/`1h`/`4h`/`24h`) |
+| `-auto-update` | `auto_update` | off |
 
 Changes apply via the control socket and persist to `/etc/config/babel-monitor` without restarting the daemon.
 
@@ -86,7 +90,7 @@ Base: `/cgi-bin/babel-monitor`
 
 | Query | Purpose |
 |-------|---------|
-| `?api=meta` (alias `hello`) | Identity + versions: `api_version` (wire contract), `schema_version` (sample layout), `package_version`, `node_id`, mac, hostname, boot_id, `ring_size`, retention |
+| `?api=meta` (alias `hello`) | Identity + versions: `api_version` (wire contract), `schema_version` (sample layout), `package_version`, `node_id`, mac, hostname, boot_id, `ring_size`, retention, `vaults_active`, `auto_update`, `update` offer summary. Optional `vault_name` / `vault_id` marks that vault active |
 | `?api=ring` | Sample-ring options + estimates; `?api=ring&set=SIZE` requires admin `authV1` cookie |
 | `?api=sync&since_seq=N&limit=M` | Samples with `seq > N` for current `boot_id` (central pollers + UI live chart tip) |
 | `?api=events&since_seq=N` | Event ring |
@@ -102,7 +106,7 @@ Optional `compress=1|0|on|off` (default from UCI; gzip level 1 when body ≥ `co
 
 Gap-tolerant: HTTP 200 when the daemon is up; responses include `truncated`, `gap_before`, `next_seq`, `complete`, `boot_id`. No per-poller state on the node.
 
-`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **15**.
+`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **16**.
 
 ### Sample host / RF / link fields (schema 12)
 
@@ -149,13 +153,14 @@ State/logs: `~/.babel-monitor/` (override with `BABEL_MONITOR_STATE`).
 
 ## Status page
 
-Open `http://<node>/babel-monitor/` — live neighbors, KPIs, routing events, and a history graph with metric tabs (LQ, Cost, Neighbors, Routes, Packets, Link I/O, Hosts, HTTP, CPU, RAM, Self RSS, RF, Logs, Top). The RAM tab plots used % from both `MemAvailable` and `MemFree` (hover shows both amounts); KPIs include **RAM avail** and **RAM free**. The Packets tab plots packet/retry/fail Δ on top and mesh up/down bitrate (bits/s) in a lower panel on the same time axis; KPIs include **Up** and **Down**. History opens at the full ring window (browser `localStorage` remembers the last Zoom/shortcut span). The chart X axis shows wall-clock time (HH:MM) on a minute-aligned viewport (Zoom±: 1m / 2m / 5m / 10m / 15m / 30m / 1h / 2h / 4h / 6h / 12h / 24h, capped at ring). Shortcut ranges are 5m / 30m / 1h / 4h / 24h (disabled when longer than `ring_size`); each shortcut snaps to the live edge. Zoom−/Zoom+/Oldest/Live sit on the same toolbar row (right-justified). Side scroll and an overview bar (click to center, drag to pan) pan within the ring. Header **Setup** opens the ring-size picker (prompts for admin password if needed; estimates + 50% free-RAM guard). The browser caches history samples and fetches only missing 5m slices (parallel); live refresh uses `api=sync` for new points. Optional header **Background update** slowly fills the rest of the ring while idle. A fixed-size history icon spins while loading (idle ring otherwise, no layout shift); sent/recv totals (60s) sit beside uptime with a 5-minute browser-side traffic sparkline; boot id and package version are on the title tooltip. Optional **WG Server** / **WG Client** / **WG Mobile** KPIs show `live/active/total` when that config has entries. When present, bottom **WireGuard Server** (inbound AREDN tunnels), **WireGuard Client** (outbound AREDN tunnels), and **WireGuard Mobile** (if the wireguard-mobile package is installed) tables list connections (name, neighbor MAC and IPs for WG Server/Client — LQM tracker MAC; mesh `canonical_ip` (br-mesh `10.*`) with tunnel `172.*` under it when encoded in a `00:00:…` MAC; type/platform for WG-M, last heard, RX/TX, rate, MTU, port; WG-M also address + established icon) with per-table Enabled-only filters and sortable columns (default name); contact/notes are omitted from the public page. Detail is live-only and not stored in the sample ring. Install/upgrade defers sample-ring RAM allocation for ~10s after apk finishes so the package GUI can show “completed” before the history buffer is malloc’d (helps low-RAM nodes). Viewing the UI does not write flash. An **Activity monitor** icon appears in the left admin bar (above Tools) via the app launcher and opens this page.
+Open `http://<node>/babel-monitor/` — live neighbors, KPIs, routing events, and a history graph with metric tabs (LQ, Cost, Neighbors, Routes, Packets, Link I/O, Hosts, HTTP, CPU, RAM, Self RSS, RF, Logs, Top). The RAM tab plots used % from both `MemAvailable` and `MemFree` (hover shows both amounts); KPIs include **RAM avail** and **RAM free**. The Packets tab plots packet/retry/fail Δ on top and mesh up/down bitrate (bits/s) in a lower panel on the same time axis; KPIs include **Up** and **Down**. History opens at the full ring window (browser `localStorage` remembers the last Zoom/shortcut span). The chart X axis shows wall-clock time (HH:MM) on a minute-aligned viewport (Zoom±: 1m / 2m / 5m / 10m / 15m / 30m / 1h / 2h / 4h / 6h / 12h / 24h, capped at ring). Shortcut ranges are 5m / 30m / 1h / 4h / 24h (disabled when longer than `ring_size`); each shortcut snaps to the live edge. Zoom−/Zoom+/Oldest/Live sit on the same toolbar row (right-justified). Side scroll and an overview bar (click to center, drag to pan) pan within the ring. Header **Setup** opens ring-size + **auto-update** (prompts for admin password if needed; estimates + 50% free-RAM guard). KPI **Vaults** shows actively connected babel-vault count. When a vault offers a newer APK and auto-update is off, a banner offers admin-only **Install update**. The browser caches history samples and fetches only missing 5m slices (parallel); live refresh uses `api=sync` for new points. Optional header **Background update** slowly fills the rest of the ring while idle. A fixed-size history icon spins while loading (idle ring otherwise, no layout shift); sent/recv totals (60s) sit beside uptime with a 5-minute browser-side traffic sparkline; boot id and package version are on the title tooltip. Optional **WG Server** / **WG Client** / **WG Mobile** KPIs show `live/active/total` when that config has entries. When present, bottom **WireGuard Server** (inbound AREDN tunnels), **WireGuard Client** (outbound AREDN tunnels), and **WireGuard Mobile** (if the wireguard-mobile package is installed) tables list connections (name, neighbor MAC and IPs for WG Server/Client — LQM tracker MAC; mesh `canonical_ip` (br-mesh `10.*`) with tunnel `172.*` under it when encoded in a `00:00:…` MAC; type/platform for WG-M, last heard, RX/TX, rate, MTU, port; WG-M also address + established icon) with per-table Enabled-only filters and sortable columns (default name); contact/notes are omitted from the public page. Detail is live-only and not stored in the sample ring. Install/upgrade defers sample-ring RAM allocation for ~10s after apk finishes so the package GUI can show “completed” before the history buffer is malloc’d (helps low-RAM nodes). Viewing the UI does not write flash. An **Activity monitor** icon appears in the left admin bar (above Tools) via the app launcher and opens this page.
 
 ## Layout
 
 ```
 .
   build.sh / tools/mkapk.py / README.md
+  docs/babel-vault-update-api.md
   tools/babel-monitor-poller
   src/
     etc/init.d/babel-monitor

@@ -5,7 +5,7 @@ import * as math from "math";
 
 export function packageVersion()
 {
-    return "0.1.94-r0";
+    return "0.1.96-r0";
 };
 
 /**
@@ -13,9 +13,13 @@ export function packageVersion()
  * Bump when endpoints, query params, or response fields change in a way
  * that clients must adapt (independent of SCHEMA_VERSION / packageVersion).
  */
-export const API_VERSION = 15;
+export const API_VERSION = 16;
 /** Node push: continuous failure window before disarm (seconds). */
 export const PUSH_RETRY_MAX_S = 1800;
+/** Max download/install attempts per offered APK version. */
+export const UPDATE_MAX_ATTEMPTS = 5;
+/** Active vault window floor (seconds). */
+export const VAULT_ACTIVE_MIN_S = 60;
 /** Cap live WG detail rows per table (RAM bound; not in sample ring). */
 export const WG_PEER_CAP = 64;
 export const SCHEMA_VERSION = 12;
@@ -240,4 +244,49 @@ export function nowUnix()
 export function bootIdNew()
 {
     return sprintf("%d-%d", nowUnix(), math.rand() % 1000000);
+};
+
+/**
+ * Parse "X.Y.Z-rN" (or "X.Y.Z") into [X,Y,Z,rN] ints for comparison.
+ * Returns null if unparsable.
+ */
+export function parsePackageVersion(v)
+{
+    const s = trim(`${v || ""}`);
+    const m = match(s, /^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-r([0-9]+))?$/);
+    if (!m) {
+        return null;
+    }
+    return [ int(m[1]), int(m[2]), int(m[3]), int(m[4] != null ? m[4] : 0) ];
+};
+
+/** Negative / 0 / positive like strcmp for package versions. */
+export function comparePackageVersion(a, b)
+{
+    const pa = parsePackageVersion(a);
+    const pb = parsePackageVersion(b);
+    if (!pa && !pb) {
+        return 0;
+    }
+    if (!pa) {
+        return -1;
+    }
+    if (!pb) {
+        return 1;
+    }
+    for (let i = 0; i < 4; i++) {
+        if (pa[i] < pb[i]) {
+            return -1;
+        }
+        if (pa[i] > pb[i]) {
+            return 1;
+        }
+    }
+    return 0;
+};
+
+/** True if candidate is strictly newer than current. */
+export function isNewerPackageVersion(candidate, current)
+{
+    return comparePackageVersion(candidate, current) > 0;
 };

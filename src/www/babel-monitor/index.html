@@ -62,6 +62,36 @@
     cursor: pointer;
   }
   header .setup-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .update-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+    margin: 0 0 12px;
+    padding: 10px 14px;
+    background: #2a3340;
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    font-size: 13px;
+  }
+  .update-banner[hidden] { display: none; }
+  .update-banner a, .update-banner button.linkish {
+    color: var(--accent);
+    background: none;
+    border: none;
+    padding: 0;
+    font: inherit;
+    cursor: pointer;
+    text-decoration: underline;
+  }
+  .setup-auto {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 12px 0 4px;
+    font-size: 13px;
+  }
+  .setup-auto input { margin: 0; }
   header .bg-update {
     display: inline-flex;
     align-items: center;
@@ -561,6 +591,11 @@
   <div class="meta" id="identity">connecting…</div>
 </header>
 <div class="err" id="err" hidden></div>
+<div class="update-banner" id="updateBanner" hidden>
+  <span id="updateBannerText"></span>
+  <button type="button" class="linkish" id="updateInstallBtn">Install update</button>
+  <span id="updateBannerStatus" style="color:var(--muted)"></span>
+</div>
 <main>
   <div class="row" id="kpis"></div>
   <section>
@@ -768,11 +803,16 @@
 <div class="modal-back" id="ringModal" hidden>
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ringModalTitle">
     <header>
-      <h3 id="ringModalTitle">Sample ring size</h3>
+      <h3 id="ringModalTitle">Setup</h3>
       <button type="button" class="close-btn" id="ringModalClose" aria-label="Close">×</button>
     </header>
     <div class="body">
       <p class="note" id="ringModalNote"></p>
+      <label class="setup-auto" id="autoUpdateRow" hidden>
+        <input type="checkbox" id="autoUpdateChk">
+        Auto-update from babel-vault (off by default)
+      </label>
+      <p class="note" style="margin-top:4px">Sample ring size</p>
       <table>
         <thead>
           <tr><th></th><th>Buffer</th><th>Est. RAM</th><th></th></tr>
@@ -1873,7 +1913,29 @@
     }
     isAdmin = true;
     closeLoginModal();
+    if (updateInstallPending) {
+      updateInstallPending = false;
+      await requestUpdateInstall();
+      return;
+    }
     await openRingModal();
+  }
+
+  async function setAutoUpdate(on) {
+    const data = await getJsonRetry(API + "?api=setup&auto_update=" +
+      encodeURIComponent(on ? "on" : "off"));
+    if (data.ok === false || data.error) {
+      throw new Error(data.error || "set auto_update failed");
+    }
+    if (ringInfo) {
+      ringInfo.auto_update = on ? "on" : "off";
+    }
+    if (data.update) renderUpdateBanner(data.update);
+    else if (lastUpdateInfo) {
+      lastUpdateInfo.auto_update = on;
+      renderUpdateBanner(lastUpdateInfo);
+    }
+    return data;
   }
 
   function currentRingSize() {
@@ -1894,6 +1956,8 @@
     const note = $("ringModalNote");
     const body = $("ringModalBody");
     const err = $("ringModalError");
+    const autoRow = $("autoUpdateRow");
+    const autoChk = $("autoUpdateChk");
     if (err) err.textContent = "";
     if (!body) return;
     const avail = data.mem_available_kb != null
@@ -1901,8 +1965,14 @@
     const cur = data.ring_size || currentRingSize();
     if (pendingRingSize == null) pendingRingSize = cur;
     note.textContent = isAdmin
-      ? ("Free RAM ~" + avail + ". Options over 50% of effective free RAM are disabled. Confirm applies the change and clears history.")
-      : ("Free RAM ~" + avail + ". Admin login required to change the ring size.");
+      ? ("Free RAM ~" + avail + ". Options over 50% of effective free RAM are disabled. Confirm applies ring changes and clears history.")
+      : ("Free RAM ~" + avail + ". Admin login required to change setup.");
+    if (autoRow && autoChk) {
+      autoRow.hidden = !isAdmin;
+      const on = data.auto_update === true || data.auto_update === "on";
+      autoChk.checked = !!on;
+      autoChk.disabled = !isAdmin;
+    }
     const opts = data.options || [];
     body.innerHTML = opts.map(function (o) {
       const isPending = pendingRingSize === o.id;
@@ -2571,6 +2641,69 @@
     return n + " KB";
   }
 
+  let lastUpdateInfo = null;
+  let updateInstallPending = false;
+
+  function renderUpdateBanner(upd) {
+    lastUpdateInfo = upd;
+    const banner = $("updateBanner");
+    const text = $("updateBannerText");
+    const status = $("updateBannerStatus");
+    const btn = $("updateInstallBtn");
+    if (!banner || !text) return;
+    const available = !!(upd && upd.available && upd.available_version);
+    const autoOn = !!(upd && (upd.auto_update === true || upd.auto_update === "on"));
+    const busy = upd && (upd.status === "pending" || upd.status === "downloading"
+      || upd.status === "installing");
+    /* Banner only when a newer version exists and auto-update is off */
+    if (!available || autoOn) {
+      banner.hidden = true;
+      return;
+    }
+    banner.hidden = false;
+    text.textContent = "babel-monitor " + upd.available_version + " is available.";
+    if (btn) {
+      btn.hidden = !!busy;
+      btn.disabled = !!busy;
+    }
+    if (status) {
+      if (busy) {
+        status.textContent = "Installing… (" + (upd.status || "") +
+          (upd.attempts ? ", try " + upd.attempts : "") + ")";
+      } else if (upd.status === "failed") {
+        status.textContent = "Last install failed" +
+          (upd.last_error ? ": " + upd.last_error : "");
+      } else if (upd.status === "done") {
+        status.textContent = "Install scheduled";
+      } else {
+        status.textContent = "";
+      }
+    }
+  }
+
+  async function requestUpdateInstall() {
+    const data = await getJsonRetry(API + "?api=update-install");
+    if (data.ok === false || data.error) {
+      throw new Error(data.error || "install failed");
+    }
+    if (data.update) renderUpdateBanner(data.update);
+    return data;
+  }
+
+  async function ensureAdminThenInstall() {
+    try {
+      const ring = await fetchRingInfo();
+      if (ring.is_admin) {
+        await requestUpdateInstall();
+        return;
+      }
+    } catch (e) {
+      /* fall through to login */
+    }
+    updateInstallPending = true;
+    openLoginModal();
+  }
+
   function fmtUptime(sec) {
     if (sec == null || sec === "") return "—";
     let n = Math.floor(Number(sec));
@@ -2659,6 +2792,8 @@
             "Capacity " + cap + " slots ≈ " + formatAxisOffset(ret) +
             " at " + interval + "s interval (ring_size " + sizeLabel + ").";
         })()],
+      ["Vaults", m.vaults_active != null ? m.vaults_active : 0,
+        "babel-vault sessions with recent push success or identified poll"],
       ["LQM", s.lqm_ok ? "ok" : "not ok",
         "Link Quality Manager data was readable for this sample",
         s.lqm_ok ? "ok" : "warn"],
@@ -2666,6 +2801,7 @@
         "Babel neighbor dump was readable for this sample",
         s.babel_ok ? "ok" : "warn"]
     ];
+    renderUpdateBanner(m.update || null);
     const wg = live.wg || {};
     const wgTip =
       "live = recent WireGuard handshake (≤300s)\n" +
@@ -3991,6 +4127,24 @@
     });
   });
 
+  $("updateInstallBtn").addEventListener("click", function () {
+    ensureAdminThenInstall().catch(function (e) {
+      setErr("Update: " + e.message);
+    });
+  });
+
+  $("autoUpdateChk").addEventListener("change", function (ev) {
+    if (!isAdmin) {
+      ev.target.checked = !ev.target.checked;
+      return;
+    }
+    setAutoUpdate(!!ev.target.checked).catch(function (e) {
+      ev.target.checked = !ev.target.checked;
+      const err = $("ringModalError");
+      if (err) err.textContent = e.message || "Failed to save auto-update";
+    });
+  });
+
   loadWgFilter(WG_SERVER_FILTER_KEY, "wgServerEnabledOnly");
   loadWgFilter(WG_CLIENT_FILTER_KEY, "wgClientEnabledOnly");
   loadWgFilter(WG_M_FILTER_KEY, "wgMobileEnabledOnly");
@@ -4029,9 +4183,15 @@
       syncRingFooter();
     });
   });
-  $("loginModalClose").addEventListener("click", closeLoginModal);
+  $("loginModalClose").addEventListener("click", function () {
+    updateInstallPending = false;
+    closeLoginModal();
+  });
   $("loginModal").addEventListener("click", function (ev) {
-    if (ev.target === $("loginModal")) closeLoginModal();
+    if (ev.target === $("loginModal")) {
+      updateInstallPending = false;
+      closeLoginModal();
+    }
   });
   $("loginSubmitBtn").addEventListener("click", function () {
     loginAsAdmin().catch(function (e) {

@@ -1,8 +1,8 @@
 #!/usr/bin/ucode
 /**
  * babel-monitor CGI — public JSON pull API (meta/hello/sync/events/live/series/logs/syslog/apks/top)
- * plus push-register/status/clear and streaming text download (api=download).
- * Optional gzip L1 via ucode-mod-zlib. Does not touch Prometheus.
+ * plus multi-vault push-register/status/clear, setup/auto-update, update-install/status,
+ * and streaming text download (api=download). Optional gzip L1 via ucode-mod-zlib.
  */
 import * as fs from "fs";
 import * as socket from "socket";
@@ -263,6 +263,20 @@ if (api === "download") {
     handleDownload(qparam("source") || "syslog");
 }
 
+/* Optional vault identity on pull APIs — marks vault active */
+const q_vault_name = qparam("vault_name") || "";
+const q_vault_id = qparam("vault_id") || "";
+if (q_vault_name !== "" || q_vault_id !== "") {
+    let tcmd = "touch-vault";
+    if (q_vault_id !== "") {
+        tcmd += sprintf(" id_b64=%s", b64arg(q_vault_id));
+    }
+    if (q_vault_name !== "") {
+        tcmd += sprintf(" vault_b64=%s", b64arg(q_vault_name));
+    }
+    client.query(tcmd);
+}
+
 let cmd = null;
 if (api === "meta") {
     cmd = "meta";
@@ -308,9 +322,10 @@ else if (api === "apks") {
 else if (api === "top") {
     cmd = "top";
 }
-else if (api === "ring") {
+else if (api === "ring" || api === "setup") {
     const setSize = qparam("set");
-    if (setSize != null && setSize !== "") {
+    const autoUp = qparam("auto_update");
+    if ((setSize != null && setSize !== "") || (autoUp != null && autoUp !== "")) {
         if (!isAdminRequest()) {
             print("Status: 401 Unauthorized\r\n");
             print("Content-Type: application/json\r\n");
@@ -319,17 +334,46 @@ else if (api === "ring") {
             print('{"error":"admin login required","ok":false}\n');
             exit(0);
         }
-        cmd = sprintf("set ring_size=%s", common.normalizeRingSize(setSize));
+        cmd = "set";
+        if (setSize != null && setSize !== "") {
+            cmd += sprintf(" ring_size=%s", common.normalizeRingSize(setSize));
+        }
+        if (autoUp != null && autoUp !== "") {
+            cmd += sprintf(" auto_update=%s", autoUp);
+        }
     }
     else {
         cmd = "ring";
     }
 }
+else if (api === "update-status") {
+    cmd = "update-status";
+}
+else if (api === "update-install") {
+    if (!isAdminRequest()) {
+        print("Status: 401 Unauthorized\r\n");
+        print("Content-Type: application/json\r\n");
+        print("Cache-Control: no-store\r\n");
+        print("Access-Control-Allow-Origin: *\r\n\r\n");
+        print('{"error":"admin login required","ok":false}\n');
+        exit(0);
+    }
+    cmd = "update-install";
+}
 else if (api === "push-status") {
     cmd = "push-status";
 }
 else if (api === "push-clear") {
+    const post = readPostJson() || {};
+    const vault_name = post.vault_name || qparam("vault_name") || "";
+    const vault_id = post.vault_id || qparam("vault_id") || "";
     cmd = "push-clear";
+    if (vault_id !== "") {
+        cmd += sprintf(" id_b64=%s", b64arg(vault_id));
+    }
+    if (vault_name !== "") {
+        cmd += sprintf(" vault_b64=%s", b64arg(vault_name));
+    }
 }
 else if (api === "push-register") {
     const post = readPostJson() || {};
@@ -341,6 +385,8 @@ else if (api === "push-register") {
     const include_events = post.include_events != null ? post.include_events : qparam("include_events");
     const include_logs = post.include_logs != null ? post.include_logs : qparam("include_logs");
     const vault_name = post.vault_name || qparam("vault_name") || "";
+    const vault_id = post.vault_id || qparam("vault_id") || "";
+    const offer = post.babel_monitor_update || null;
     cmd = "push-register";
     cmd += sprintf(" callback_b64=%s", b64arg(callback_base));
     cmd += sprintf(" ingest_b64=%s", b64arg(ingest_path));
@@ -357,6 +403,12 @@ else if (api === "push-register") {
     }
     if (vault_name !== "") {
         cmd += sprintf(" vault_b64=%s", b64arg(vault_name));
+    }
+    if (vault_id !== "") {
+        cmd += sprintf(" id_b64=%s", b64arg(vault_id));
+    }
+    if (offer) {
+        cmd += sprintf(" offer_b64=%s", b64arg(sprintf("%.J", { babel_monitor_update: offer })));
     }
 }
 else {
@@ -378,14 +430,20 @@ if (!resp) {
     exit(0);
 }
 
-/* Enrich ring views with admin flag for the Samples UI */
+/* Enrich ring/setup views with admin flag for the Samples UI */
 let outObj = resp;
-if (api === "ring") {
+if (api === "ring" || api === "setup") {
     if (resp.ring) {
         outObj = resp.ring;
         outObj.ok = resp.ok;
         if (resp.error) {
             outObj.error = resp.error;
+        }
+        if (resp.settings && resp.settings.auto_update != null) {
+            outObj.auto_update = resp.settings.auto_update;
+        }
+        if (resp.update) {
+            outObj.update = resp.update;
         }
     }
     outObj.is_admin = isAdminRequest();
