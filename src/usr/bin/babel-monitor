@@ -18,6 +18,7 @@ function usage()
     print("  -compress-min <n>  Skip gzip below this many bytes\n");
     print("  -ring-size <size>  Sample ring: none|5m|30m|1h|4h|24h\n");
     print("  -auto-update <val> Auto-install vault APK offers: 1|0|on|off (default off)\n");
+    print("  -update-track <t>  Update channel: stable|nightly (default stable)\n");
     print("\n");
     print("Settings apply immediately via the control socket and persist to UCI.\n");
     print(sprintf("Package %s\n", common.packageVersion()));
@@ -39,6 +40,7 @@ function printStatus(resp)
     print(sprintf("  compress_min_bytes %s\n", s.compress_min_bytes));
     print(sprintf("  ring_size          %s\n", s.ring_size || st.ring_size || "4h"));
     print(sprintf("  auto_update        %s\n", s.auto_update || st.auto_update || "off"));
+    print(sprintf("  update_track       %s\n", s.update_track || st.update_track || "stable"));
     print("\n");
     print("status:\n");
     print(sprintf("  package            %s\n", st.package_version || common.packageVersion()));
@@ -57,8 +59,9 @@ function printStatus(resp)
     print(sprintf("  vaults_active      %s\n", st.vaults_active != null ? st.vaults_active : 0));
     const up = st.update || {};
     if (up.available) {
-        print(sprintf("  update_available   %s (from %s)\n",
-            up.available_version || "?", up.source_vault || "?"));
+        print(sprintf("  update_available   %s [%s] (from %s)\n",
+            up.available_version || "?", up.update_track || s.update_track || "stable",
+            up.source_vault || "?"));
     }
     return 0;
 }
@@ -87,7 +90,9 @@ for (let i = 0; i < length(ARGV); i++) {
         "-ring": "ring_size",
         "--ring": "ring_size",
         "-auto-update": "auto_update",
-        "--auto-update": "auto_update"
+        "--auto-update": "auto_update",
+        "-update-track": "update_track",
+        "--update-track": "update_track"
     };
     if (flags[a]) {
         if (i + 1 >= length(ARGV)) {

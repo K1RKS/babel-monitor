@@ -43,6 +43,7 @@ export function defaults()
         compress_min_bytes: 1024,
         ring_size: "4h",
         auto_update: false,
+        update_track: "stable",
         vaults: []
     };
 };
@@ -115,6 +116,7 @@ export function loadConfig()
         const cm = c.get("babel-monitor", "main", "compress_min_bytes");
         const rs = c.get("babel-monitor", "main", "ring_size");
         const au = c.get("babel-monitor", "main", "auto_update");
+        const ut = c.get("babel-monitor", "main", "update_track");
         if (e !== null) {
             cfg.enabled = common.parseBool(e, cfg.enabled);
         }
@@ -135,6 +137,9 @@ export function loadConfig()
         }
         if (au !== null) {
             cfg.auto_update = common.parseBool(au, false);
+        }
+        if (ut !== null && ut !== "") {
+            cfg.update_track = common.normalizeUpdateTrack(ut);
         }
 
         const vaults = [];
@@ -180,7 +185,8 @@ export function saveConfig(cfg)
         `\toption sync_limit '${cfg.sync_limit}'\n` +
         `\toption compress_min_bytes '${cfg.compress_min_bytes}'\n` +
         `\toption ring_size '${common.normalizeRingSize(cfg.ring_size)}'\n` +
-        `\toption auto_update '${cfg.auto_update ? "on" : "off"}'\n`;
+        `\toption auto_update '${cfg.auto_update ? "on" : "off"}'\n` +
+        `\toption update_track '${common.normalizeUpdateTrack(cfg.update_track)}'\n`;
 
     const vaults = cfg.vaults || [];
     for (let i = 0; i < length(vaults); i++) {
@@ -301,6 +307,10 @@ export function applySetting(cfg, key, val)
         return true;
     case "auto_update":
         cfg.auto_update = common.parseBool(val, cfg.auto_update);
+        return true;
+    case "update_track":
+    case "track":
+        cfg.update_track = common.normalizeUpdateTrack(val);
         return true;
     default:
         return false;

@@ -325,7 +325,9 @@ else if (api === "top") {
 else if (api === "ring" || api === "setup") {
     const setSize = qparam("set");
     const autoUp = qparam("auto_update");
-    if ((setSize != null && setSize !== "") || (autoUp != null && autoUp !== "")) {
+    const updTrack = qparam("update_track");
+    if ((setSize != null && setSize !== "") || (autoUp != null && autoUp !== "")
+        || (updTrack != null && updTrack !== "")) {
         if (!isAdminRequest()) {
             print("Status: 401 Unauthorized\r\n");
             print("Content-Type: application/json\r\n");
@@ -340,6 +342,9 @@ else if (api === "ring" || api === "setup") {
         }
         if (autoUp != null && autoUp !== "") {
             cmd += sprintf(" auto_update=%s", autoUp);
+        }
+        if (updTrack != null && updTrack !== "") {
+            cmd += sprintf(" update_track=%s", common.normalizeUpdateTrack(updTrack));
         }
     }
     else {
@@ -441,6 +446,9 @@ if (api === "ring" || api === "setup") {
         }
         if (resp.settings && resp.settings.auto_update != null) {
             outObj.auto_update = resp.settings.auto_update;
+        }
+        if (resp.settings && resp.settings.update_track != null) {
+            outObj.update_track = resp.settings.update_track;
         }
         if (resp.update) {
             outObj.update = resp.update;

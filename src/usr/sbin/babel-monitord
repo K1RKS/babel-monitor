@@ -106,12 +106,9 @@ function touchVault(vault_id)
     vault_seen[id] = time();
 }
 
-function parseUpdateOffer(obj)
+/** Parse one channel APK descriptor; null if incomplete. */
+function parseOfferChannel(u)
 {
-    if (!obj) {
-        return null;
-    }
-    const u = obj.babel_monitor_update || obj.update || null;
     if (!u) {
         return null;
     }
@@ -132,24 +129,80 @@ function parseUpdateOffer(obj)
     };
 }
 
+/**
+ * Parse babel_monitor_update from register/ACK.
+ * New shape: { stable: {...}, nightly: {...} } (either optional).
+ * Legacy flat { version, download_path, sha256 } applies to both tracks.
+ */
+function parseUpdateOffer(obj)
+{
+    if (!obj) {
+        return null;
+    }
+    const u = obj.babel_monitor_update || obj.update || null;
+    if (!u) {
+        return null;
+    }
+    let stable = parseOfferChannel(u.stable);
+    let nightly = parseOfferChannel(u.nightly);
+    /* Legacy single-offer object (no stable/nightly keys) */
+    if (!stable && !nightly && (u.version || u.download_path || u.sha256)) {
+        const one = parseOfferChannel(u);
+        if (one) {
+            stable = one;
+            nightly = one;
+        }
+    }
+    if (!stable && !nightly) {
+        return null;
+    }
+    return { stable: stable, nightly: nightly };
+}
+
+function offerChannelSummary(ch)
+{
+    if (!ch) {
+        return null;
+    }
+    return {
+        version: ch.version,
+        download_path: ch.download_path,
+        sha256: ch.sha256,
+        size: ch.size
+    };
+}
+
 function setVaultOffer(vault_id, offer)
 {
     const id = trim(vault_id || "");
     if (!length(id) || !offer) {
         return;
     }
-    vault_offers[id] = offer;
+    const cur = vault_offers[id] || { stable: null, nightly: null };
+    if (offer.stable) {
+        cur.stable = offer.stable;
+    }
+    if (offer.nightly) {
+        cur.nightly = offer.nightly;
+    }
+    vault_offers[id] = cur;
 }
 
+/** Best offer on the node's configured update_track across vaults. */
 function effectiveUpdateOffer()
 {
     const current = common.packageVersion();
+    const track = common.normalizeUpdateTrack(cfg.update_track);
     let best = null;
     let best_vid = "";
     const vaults = cfg.vaults || [];
     for (let i = 0; i < length(vaults); i++) {
         const v = vaults[i];
-        const offer = vault_offers[v.vault_id];
+        const bag = vault_offers[v.vault_id];
+        if (!bag) {
+            continue;
+        }
+        const offer = track === "nightly" ? bag.nightly : bag.stable;
         if (!offer) {
             continue;
         }
@@ -170,23 +223,49 @@ function effectiveUpdateOffer()
     }
     return {
         offer: best,
-        vault_id: best_vid
+        vault_id: best_vid,
+        track: track
     };
+}
+
+/** Highest advertised version for a track (not filtered by installed). */
+function bestOfferedVersion(track)
+{
+    let best = null;
+    const vaults = cfg.vaults || [];
+    for (let i = 0; i < length(vaults); i++) {
+        const bag = vault_offers[vaults[i].vault_id];
+        if (!bag) {
+            continue;
+        }
+        const offer = track === "nightly" ? bag.nightly : bag.stable;
+        if (!offer) {
+            continue;
+        }
+        if (!best || common.comparePackageVersion(offer.version, best.version) > 0) {
+            best = offer;
+        }
+    }
+    return best ? best.version : null;
 }
 
 function updateStatusObj()
 {
     const cur = common.packageVersion();
+    const track = common.normalizeUpdateTrack(cfg.update_track);
     const eff = effectiveUpdateOffer();
     const available = !!(eff && eff.offer);
     return {
         auto_update: !!cfg.auto_update,
+        update_track: track,
         current_version: cur,
         available_version: available ? eff.offer.version : null,
         available: available,
         source_vault: available ? eff.vault_id : null,
         sha256: available ? eff.offer.sha256 : null,
         download_path: available ? eff.offer.download_path : null,
+        stable_version: bestOfferedVersion("stable"),
+        nightly_version: bestOfferedVersion("nightly"),
         status: update_state.status || "idle",
         attempts: update_state.attempts || 0,
         last_error: update_state.last_error || ""
@@ -220,10 +299,8 @@ function vaultStatusObj(vault)
         last_http_rc: rt.last_http_rc,
         has_token: length(vault.token || "") > 0,
         update_offer: offer ? {
-            version: offer.version,
-            download_path: offer.download_path,
-            sha256: offer.sha256,
-            size: offer.size
+            stable: offerChannelSummary(offer.stable),
+            nightly: offerChannelSummary(offer.nightly)
         } : null
     };
 }
@@ -575,8 +652,9 @@ function beginUpdate(force)
     update_state.source_vault = eff.vault_id;
     update_state.logs_pushed = false;
     update_state.status = "pending";
-    logMonitor(sprintf("update %s from vault %s starting (auto=%s)",
-        eff.offer.version, eff.vault_id, cfg.auto_update ? "on" : "off"));
+    logMonitor(sprintf("update %s [%s] from vault %s starting (auto=%s)",
+        eff.offer.version, common.normalizeUpdateTrack(cfg.update_track),
+        eff.vault_id, cfg.auto_update ? "on" : "off"));
     scheduleUpdate(200);
     return { ok: true, status: "pending", version: eff.offer.version };
 }
@@ -775,8 +853,12 @@ function doUpdateTick()
     logMonitor(sprintf("update: download attempt %d/%d version %s",
         update_state.attempts, common.UPDATE_MAX_ATTEMPTS, update_state.target_version));
 
-    const offer = vault_offers[vault.vault_id];
-    const dl = downloadApk(vault, offer || eff.offer);
+    const bag = vault_offers[vault.vault_id];
+    const track = common.normalizeUpdateTrack(cfg.update_track);
+    const channel = bag
+        ? (track === "nightly" ? bag.nightly : bag.stable)
+        : null;
+    const dl = downloadApk(vault, channel || eff.offer);
     if (!dl.ok) {
         update_state.last_error = dl.error || "download failed";
         logMonitor(sprintf("update: attempt %d failed: %s", update_state.attempts, update_state.last_error));
@@ -1177,6 +1259,7 @@ function ringOptionsPayload()
         buffer_bytes: cur_bytes,
         effective_free_bytes: effective_bytes,
         auto_update: cfg.auto_update ? "on" : "off",
+        update_track: common.normalizeUpdateTrack(cfg.update_track),
         options: options
     };
 }
@@ -1214,6 +1297,7 @@ function metaObj()
         buffer_bytes: common.ringBufferBytes(cfg.ring_size),
         daemon_rss_kb: readDaemonRssKb(),
         auto_update: cfg.auto_update ? "on" : "off",
+        update_track: common.normalizeUpdateTrack(cfg.update_track),
         vaults_active: activeVaultCount(),
         update: updateStatusObj()
     };
@@ -1382,7 +1466,8 @@ function handleRequest(line)
                 sync_limit: cfg.sync_limit,
                 compress_min_bytes: cfg.compress_min_bytes,
                 ring_size: common.normalizeRingSize(cfg.ring_size),
-                auto_update: cfg.auto_update ? "on" : "off"
+                auto_update: cfg.auto_update ? "on" : "off",
+                update_track: common.normalizeUpdateTrack(cfg.update_track)
             },
             status: metaObj()
         };
@@ -1601,6 +1686,7 @@ function handleRequest(line)
         let changed = false;
         const prev_interval = cfg.sample_interval;
         const prev_ring = common.normalizeRingSize(cfg.ring_size);
+        const prev_track = common.normalizeUpdateTrack(cfg.update_track);
         for (let k in args) {
             if (configlib.applySetting(cfg, k, args[k])) {
                 changed = true;
@@ -1626,6 +1712,15 @@ function handleRequest(line)
             storelib.resizeSampleRing(store, common.ringSlots(new_ring));
             gc();
         }
+        if (common.normalizeUpdateTrack(cfg.update_track) !== prev_track) {
+            /* Track change: re-evaluate offers from idle */
+            update_state.status = "idle";
+            update_state.attempts = 0;
+            update_state.last_error = "";
+            update_state.target_version = "";
+            update_state.source_vault = "";
+            update_state.logs_pushed = false;
+        }
         configlib.saveConfig(cfg);
         if (sample_timer && cfg.sample_interval !== prev_interval) {
             sample_timer.set(cfg.sample_interval * 1000);
@@ -1640,7 +1735,8 @@ function handleRequest(line)
                 sync_limit: cfg.sync_limit,
                 compress_min_bytes: cfg.compress_min_bytes,
                 ring_size: common.normalizeRingSize(cfg.ring_size),
-                auto_update: cfg.auto_update ? "on" : "off"
+                auto_update: cfg.auto_update ? "on" : "off",
+                update_track: common.normalizeUpdateTrack(cfg.update_track)
             },
             ring: ringOptionsPayload(),
             update: updateStatusObj()

@@ -92,6 +92,21 @@
     font-size: 13px;
   }
   .setup-auto input { margin: 0; }
+  .setup-track {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+    margin: 8px 0 4px;
+    font-size: 13px;
+  }
+  .setup-track label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+  }
+  .setup-track input { margin: 0; }
   header .bg-update {
     display: inline-flex;
     align-items: center;
@@ -812,6 +827,11 @@
         <input type="checkbox" id="autoUpdateChk">
         Auto-update from babel-vault (off by default)
       </label>
+      <div class="setup-track" id="updateTrackRow" hidden>
+        <span style="color:var(--muted)">Update track:</span>
+        <label><input type="radio" name="updateTrack" id="updateTrackStable" value="stable"> Stable</label>
+        <label><input type="radio" name="updateTrack" id="updateTrackNightly" value="nightly"> Nightly</label>
+      </div>
       <p class="note" style="margin-top:4px">Sample ring size</p>
       <table>
         <thead>
@@ -1938,6 +1958,24 @@
     return data;
   }
 
+  async function setUpdateTrack(track) {
+    const t = track === "nightly" ? "nightly" : "stable";
+    const data = await getJsonRetry(API + "?api=setup&update_track=" +
+      encodeURIComponent(t));
+    if (data.ok === false || data.error) {
+      throw new Error(data.error || "set update_track failed");
+    }
+    if (ringInfo) {
+      ringInfo.update_track = t;
+    }
+    if (data.update) renderUpdateBanner(data.update);
+    else if (lastUpdateInfo) {
+      lastUpdateInfo.update_track = t;
+      renderUpdateBanner(lastUpdateInfo);
+    }
+    return data;
+  }
+
   function currentRingSize() {
     return (ringInfo && ringInfo.ring_size) || ringSize || "4h";
   }
@@ -1958,6 +1996,9 @@
     const err = $("ringModalError");
     const autoRow = $("autoUpdateRow");
     const autoChk = $("autoUpdateChk");
+    const trackRow = $("updateTrackRow");
+    const trackStable = $("updateTrackStable");
+    const trackNightly = $("updateTrackNightly");
     if (err) err.textContent = "";
     if (!body) return;
     const avail = data.mem_available_kb != null
@@ -1972,6 +2013,14 @@
       const on = data.auto_update === true || data.auto_update === "on";
       autoChk.checked = !!on;
       autoChk.disabled = !isAdmin;
+    }
+    if (trackRow && trackStable && trackNightly) {
+      trackRow.hidden = !isAdmin;
+      const track = (data.update_track === "nightly") ? "nightly" : "stable";
+      trackStable.checked = track === "stable";
+      trackNightly.checked = track === "nightly";
+      trackStable.disabled = !isAdmin;
+      trackNightly.disabled = !isAdmin;
     }
     const opts = data.options || [];
     body.innerHTML = opts.map(function (o) {
@@ -2661,7 +2710,9 @@
       return;
     }
     banner.hidden = false;
-    text.textContent = "babel-monitor " + upd.available_version + " is available.";
+    const track = upd.update_track === "nightly" ? "nightly" : "stable";
+    text.textContent = "babel-monitor " + upd.available_version +
+      " (" + track + ") is available.";
     if (btn) {
       btn.hidden = !!busy;
       btn.disabled = !!busy;
@@ -4144,6 +4195,22 @@
       if (err) err.textContent = e.message || "Failed to save auto-update";
     });
   });
+
+  function onUpdateTrackChange(ev) {
+    if (!isAdmin) return;
+    const t = ev.target.value === "nightly" ? "nightly" : "stable";
+    setUpdateTrack(t).catch(function (e) {
+      const err = $("ringModalError");
+      if (err) err.textContent = e.message || "Failed to save update track";
+      if (ringInfo) {
+        const cur = ringInfo.update_track === "nightly" ? "nightly" : "stable";
+        $("updateTrackStable").checked = cur === "stable";
+        $("updateTrackNightly").checked = cur === "nightly";
+      }
+    });
+  }
+  $("updateTrackStable").addEventListener("change", onUpdateTrackChange);
+  $("updateTrackNightly").addEventListener("change", onUpdateTrackChange);
 
   loadWgFilter(WG_SERVER_FILTER_KEY, "wgServerEnabledOnly");
   loadWgFilter(WG_CLIENT_FILTER_KEY, "wgClientEnabledOnly");
