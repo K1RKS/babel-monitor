@@ -805,6 +805,104 @@ function readDaemonRssKb()
 }
 
 /**
+ * Newest AREDN snrlog line for a station (written once a minute by mgr/snrlog):
+ *   "MM/DD/YYYY HH:MM,signal,noise,txMCS,txMbps,rxMCS,rxMbps"
+ * Only the file tail is read, and parsed values are reused until mtime changes.
+ */
+function readSnrlogTail(cache, next, mac)
+{
+    if (!mac) {
+        return null;
+    }
+    const path = `/tmp/snrlog/${mac}`;
+    const st = fs.stat(path);
+    if (!st) {
+        return null;
+    }
+    const prev = cache[mac];
+    if (prev && prev.mtime === st.mtime) {
+        next[mac] = prev;
+        return prev.v;
+    }
+    const f = fs.open(path, "r");
+    if (!f) {
+        return null;
+    }
+    if (st.size > 256) {
+        f.seek(st.size - 256);
+    }
+    const tail = f.read(256);
+    f.close();
+    let v = null;
+    const lines = split(tail || "", "\n");
+    for (let i = length(lines) - 1; i >= 0; i--) {
+        const p = split(trim(lines[i]), ",");
+        if (length(p) >= 7) {
+            v = {
+                signal: +p[1],
+                noise: +p[2],
+                tx_mcs: +p[3],
+                tx_mbps: +p[4],
+                rx_mcs: +p[5],
+                rx_mbps: +p[6]
+            };
+            break;
+        }
+    }
+    next[mac] = { mtime: st.mtime, v: v };
+    return v;
+}
+
+function numOrNull(v)
+{
+    if (v == null || v === "") {
+        return null;
+    }
+    const n = +v;
+    return n == n ? n : null;
+}
+
+/** Per-RF-neighbor link detail from an LQM tracker plus its snrlog tail. */
+function rfDetail(tr, snr)
+{
+    const ping_s = numOrNull(tr.ping_success_time);
+    let tx_mbps = numOrNull(tr.tx_bitrate);
+    let rx_mbps = numOrNull(tr.rx_bitrate);
+    let signal = numOrNull(tr.signal);
+    let noise = null;
+    let tx_mcs = null;
+    let rx_mcs = null;
+    if (snr) {
+        /* Keep signal and noise as one snrlog pair (what AREDN's chart plots). */
+        if (snr.signal == snr.signal && snr.noise == snr.noise) {
+            signal = snr.signal;
+            noise = snr.noise;
+        }
+        tx_mcs = numOrNull(snr.tx_mcs);
+        rx_mcs = numOrNull(snr.rx_mcs);
+        if (tx_mbps == null && snr.tx_mbps > 0) {
+            tx_mbps = snr.tx_mbps;
+        }
+        if (rx_mbps == null && snr.rx_mbps > 0) {
+            rx_mbps = snr.rx_mbps;
+        }
+    }
+    return {
+        rev_snr: numOrNull(tr.rev_snr),
+        signal: signal,
+        noise: noise,
+        tx_mbps: tx_mbps,
+        rx_mbps: rx_mbps,
+        tx_mcs: tx_mcs,
+        rx_mcs: rx_mcs,
+        lq: numOrNull(tr.lq),
+        rev_lq: numOrNull(tr.rev_lq),
+        ping_ms: ping_s != null ? ping_s * 1000 : null,
+        ping_q: numOrNull(tr.ping_quality)
+    };
+}
+
+/**
  * 1s peak sampler — call from daemon timer between samples.
  * Updates store.last.cpu_peak_pct with max busy% over short windows.
  */
@@ -1041,6 +1139,8 @@ export function collectSample(store, cfg)
         link_delta_by_dev[dev] = { tx: dtx, rx: drx };
     }
 
+    const snrlog_prev = store.last.snrlog || {};
+    const snrlog_next = {};
     if (lqm && lqm.trackers) {
         for (let mac in lqm.trackers) {
             const tr = lqm.trackers[mac];
@@ -1058,7 +1158,8 @@ export function collectSample(store, cfg)
                 if (!label || label === "") {
                     label = tr.canonical_ip || mac;
                 }
-                push(rf_cands, { id: `${label}`, snr: snr });
+                const sl = readSnrlogTail(snrlog_prev, snrlog_next, lc(`${tr.mac || mac}`));
+                push(rf_cands, { id: `${label}`, snr: snr, detail: rfDetail(tr, sl) });
             }
             if (tr.type === "RF" && tr.tx_bitrate) {
                 br_sum += int(tr.tx_bitrate);
@@ -1119,11 +1220,14 @@ export function collectSample(store, cfg)
             }
         }
     }
+    store.last.snrlog = snrlog_next;
     const rf = {};
+    const rfx = {};
     const rf_cap = common.RF_NEIGHBOR_CAP;
     const rf_take = length(rf_cands) < rf_cap ? length(rf_cands) : rf_cap;
     for (let i = 0; i < rf_take; i++) {
         rf[rf_cands[i].id] = rf_cands[i].snr;
+        rfx[rf_cands[i].id] = rf_cands[i].detail;
     }
 
     /* Deduplicate link candidates by id (prefer highest score), sort, cap */
@@ -1364,6 +1468,7 @@ export function collectSample(store, cfg)
     }
     if (rf_n) {
         sample.rf = rf;
+        sample.rfx = rfx;
     }
     let links_n = 0;
     for (let _k in links) {

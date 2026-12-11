@@ -5,7 +5,7 @@ import * as math from "math";
 
 export function packageVersion()
 {
-    return "0.1.98-r0";
+    return "0.1.99-r0";
 };
 
 /**
@@ -13,7 +13,7 @@ export function packageVersion()
  * Bump when endpoints, query params, or response fields change in a way
  * that clients must adapt (independent of SCHEMA_VERSION / packageVersion).
  */
-export const API_VERSION = 18;
+export const API_VERSION = 19;
 /** Update channel: stable (default) or nightly. */
 export const UPDATE_TRACK_IDS = [ "stable", "nightly" ];
 /** Node push: continuous failure window before disarm (seconds). */
@@ -24,7 +24,7 @@ export const UPDATE_MAX_ATTEMPTS = 5;
 export const VAULT_ACTIVE_MIN_S = 60;
 /** Cap live WG detail rows per table (RAM bound; not in sample ring). */
 export const WG_PEER_CAP = 64;
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 export const SOCK_PATH = "/var/run/babel-monitor.sock";
 export const RUN_DIR = "/var/run/babel-monitor";
 /** Max sample slots (24h @ 10s). Actual capacity comes from UCI ring_size. */
@@ -49,7 +49,23 @@ export const STUCK_COST = 65535;
 export const STUCK_MIN_LQ = 50;
 
 /**
- * Dense sample vector layout (schema 12) — fixed width, mutated in place:
+ * Per-RF-neighbor detail record (schema 13), aligned with RF pair i:
+ *  0 rev_snr (dB), 1 signal (dBm), 2 noise (dBm),
+ *  3 tx_mbps x10, 4 rx_mbps x10, 5 tx_mcs, 6 rx_mcs,
+ *  7 lq (%), 8 rev_lq (%), 9 ping_ms x10, 10 ping_q (%).
+ * RF_NA marks an unknown value.
+ */
+export const RF_DETAIL_FIELDS = [
+    "rev_snr", "signal", "noise", "tx_mbps", "rx_mbps",
+    "tx_mcs", "rx_mcs", "lq", "rev_lq", "ping_ms", "ping_q"
+];
+export const RF_DETAIL_W = 11;
+/** Fields stored x10 in the dense row (decimal Mb/s / ms on the wire). */
+export const RF_DETAIL_X10 = { tx_mbps: true, rx_mbps: true, ping_ms: true };
+export const RF_NA = -32768;
+
+/**
+ * Dense sample vector layout (schema 13) — fixed width, mutated in place:
  *  0 t, 1 seq,
  *  2 neighbor_count, 3 routable_count,
  *  4 route_count_20, 5 route_count_21, 6 route_count_22,
@@ -70,13 +86,15 @@ export const STUCK_MIN_LQ = 50;
  *  39 net_tx_bps, 40 net_rx_bps (bits/s over the same mesh devs as 13/31),
  *  then RF_NEIGHBOR_CAP pairs (label_idx, snr),
  *  then LINK_IO_CAP triples (label_idx, tx, rx),
- *  then COST_NEIGHBOR_CAP pairs (label_idx, cost).
+ *  then COST_NEIGHBOR_CAP pairs (label_idx, cost),
+ *  then RF_NEIGHBOR_CAP detail records (RF_DETAIL_W each; record i ↔ RF pair i).
  */
 export const SAMPLE_HDR = 41;
-export const SAMPLE_WIDTH = SAMPLE_HDR
+export const RF_DETAIL_BASE = SAMPLE_HDR
     + RF_NEIGHBOR_CAP * 2
     + LINK_IO_CAP * 3
     + COST_NEIGHBOR_CAP * 2;
+export const SAMPLE_WIDTH = RF_DETAIL_BASE + RF_NEIGHBOR_CAP * RF_DETAIL_W;
 
 export function normalizeRingSize(v)
 {
@@ -138,7 +156,7 @@ export function ringBufferBytes(id)
 
 /**
  * Pick initial ring_size from MemAvailable (kB) at package install.
- * Thresholds: <2MB none; ≤4MB 5m; ≤6MB 1h; ≤30MB 4h; else 24h.
+ * Thresholds: <2MB none; ≤4MB 5m; ≤6MB 1h; ≤60MB 4h; else 24h.
  * (30m is manual-only — not auto-selected.)
  */
 export function pickRingSizeFromFreeKb(avail_kb)
@@ -153,7 +171,7 @@ export function pickRingSizeFromFreeKb(avail_kb)
     if (a <= 6144) {
         return "1h";
     }
-    if (a <= 30720) {
+    if (a <= 61440) {
         return "4h";
     }
     return "24h";

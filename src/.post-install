@@ -19,7 +19,7 @@ pick_ring_size() {
 		echo 5m
 	elif [ "$avail_kb" -le 6144 ]; then
 		echo 1h
-	elif [ "$avail_kb" -le 30720 ]; then
+	elif [ "$avail_kb" -le 61440 ]; then
 		echo 4h
 	else
 		echo 24h

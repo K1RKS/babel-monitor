@@ -20,7 +20,7 @@ chmod +x \
   tools/babel-monitor-poller
 python3 tools/mkapk.py \
   -n babel-monitor \
-  -v 0.1.98 \
+  -v 0.1.99 \
   -r r0 \
   -a noarch \
   -d src \

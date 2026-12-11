@@ -4,7 +4,7 @@ Side-loaded AREDN APK that keeps Babel / LQM / arednlink metrics in RAM, exposes
 stateless JSON pull API for external historians, a public status page, and a
 live-config CLI.
 
-- Package: `babel-monitor-0.1.98-r0.apk`
+- Package: `babel-monitor-0.1.99-r0.apk`
 - Daemon: `babel-monitord`
 - CLI: `babel-monitor`
 - Status UI: `/babel-monitor/`
@@ -17,7 +17,7 @@ live-config CLI.
 ./build.sh
 ```
 
-APK lands in `dist/babel-monitor-0.1.98-r0.apk`.
+APK lands in `dist/babel-monitor-0.1.99-r0.apk`.
 
 ## Install on a node
 
@@ -30,10 +30,10 @@ From the work-area root (after configuring `install_package_remotely.conf`):
 Or copy the APK and:
 
 ```sh
-apk add --allow-untrusted /tmp/babel-monitor-0.1.98-r0.apk
+apk add --allow-untrusted /tmp/babel-monitor-0.1.99-r0.apk
 ```
 
-## Push API (api_version 18)
+## Push API (api_version 19)
 
 Vault-initiated enroll for babel-vault (cleartext HTTP only). **Multiple vaults** may register; each upserts by `vault_id` / `vault_name`.
 
@@ -51,8 +51,8 @@ Node POSTs sample/event batches to each vault’s `{callback_base}{ingest_path}`
 ## On-node storage
 
 - Configurable in-RAM sample ring via UCI `ring_size`: `none` | `5m` | `30m` | `1h` | `4h` | `24h` (slots @ 10s: 0 / 30 / 180 / 360 / 1440 / 8640) + event ring (`512`)
-- `.post-install` picks `ring_size` from `MemAvailable`: `<2MB→none`, `≤4MB→5m`, `≤6MB→1h`, `≤30MB→4h`, else `24h` (30m is manual-only)
-- Each sample slot is a slice of one **flat int buffer** (schema 12), overwritten in place via a rolling head index; resizing clears history
+- `.post-install` picks `ring_size` from `MemAvailable`: `<2MB→none`, `≤4MB→5m`, `≤6MB→1h`, `≤60MB→4h`, else `24h` (30m is manual-only)
+- Each sample slot is a slice of one **flat int buffer** (schema 13), overwritten in place via a rolling head index; resizing clears history
 - `none` keeps live KPIs/neighbors but disables History metric tabs that need the ring (Logs / Top stay available)
 - RF/link **names** live in a shared label dictionary (cap 64); the buffer stores indices + values only
 - Series expands at most **5 minutes** of samples per API call (UI stitches longer windows; shortcut buttons above retention are disabled; pan uses `end_age`)
@@ -107,11 +107,11 @@ Optional `compress=1|0|on|off` (default from UCI; gzip level 1 when body ≥ `co
 
 Gap-tolerant: HTTP 200 when the daemon is up; responses include `truncated`, `gap_before`, `next_seq`, `complete`, `boot_id`. No per-poller state on the node.
 
-`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **18**.
+`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **19**.
 
-### Sample host / RF / link fields (schema 12)
+### Sample host / RF / link fields (schema 13)
 
-Wire samples (sync/series/live) use named fields. Internally the ring is one **flat int buffer** (schema 12; slots overwritten in place). RF/link/cost **labels live once** in a shared dictionary (`LABEL_CAP=64`); each sample stores label indices + values only.
+Wire samples (sync/series/live) use named fields. Internally the ring is one **flat int buffer** (schema 13; slots overwritten in place). RF/link/cost **labels live once** in a shared dictionary (`LABEL_CAP=64`); each sample stores label indices + values only.
 
 | Field | Meaning |
 |-------|---------|
@@ -126,6 +126,7 @@ Wire samples (sync/series/live) use named fields. Internally the ring is one **f
 | `cpu_peak_pct` | Peak busy % from 1s windows within the interval |
 | `mean_snr` | Average SNR across RF LQM trackers (AVG on the RF graph) |
 | `rf` | Present only when RF neighbors exist: label → SNR (hostname when known; capped at 12) |
+| `rfx` | Same keys as `rf`: per-link detail `{rev_snr, signal, noise, tx_mbps, rx_mbps, tx_mcs, rx_mcs, lq, rev_lq, ping_ms, ping_q}` (dB, dBm, Mb/s, %, ms; unknown fields omitted). Signal/bitrate/LQ/ping from LQM; noise floor and MCS from the newest `/tmp/snrlog/<mac>` line (same source as AREDN's neighbor signal chart). Schema 13 |
 | `tx_packets_delta` / `rx_packets_delta` | Node-wide packet Δ since last sample (unique mesh ifaces via sysfs) |
 | `net_tx_bps` / `net_rx_bps` | Mesh up/down bitrate in **bits/s**, averaged over the sample interval (sysfs `tx_bytes`/`rx_bytes` Δ on the same mesh ifaces as the packet Δ) |
 | `tx_retries_delta` / `tx_fail_delta` | LQM TX retry/fail Δ (mainly RF) |

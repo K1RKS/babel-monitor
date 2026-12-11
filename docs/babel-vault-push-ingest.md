@@ -1,6 +1,6 @@
-# babel-monitor → babel-vault ingest (api_version 18)
+# babel-monitor → babel-vault ingest (api_version 19)
 
-Package ≥ **0.1.98-r0**. Cleartext HTTP only.
+Package ≥ **0.1.99-r0** (schema 13). api 18 / schema 12 (0.1.98) rows are 125 wide and lack the RF detail block. Cleartext HTTP only.
 
 The node POSTs batches to `{callback_base}{ingest_path}` with:
 
@@ -18,11 +18,11 @@ Compression uses gzip level 1 when UCI `compress` is on and JSON size ≥ `compr
 
 ```json
 {
-  "api_version": 18,
-  "schema_version": 12,
-  "package_version": "0.1.98-r0",
+  "api_version": 19,
+  "schema_version": 13,
+  "package_version": "0.1.99-r0",
   "sample_encoding": "dense",
-  "sample_width": 125,
+  "sample_width": 257,
   "mac": "…",
   "node_id": "10.x.x.x",
   "hostname": "…",
@@ -43,7 +43,7 @@ Compression uses gzip level 1 when UCI `compress` is on and JSON size ≥ `compr
     "retention_s": 86400,
     "sample_interval": 10,
     "sample_encoding": "dense",
-    "sample_width": 125,
+    "sample_width": 257,
     "truncated": false,
     "gap_before": null,
     "oldest_seq": 1,
@@ -55,7 +55,7 @@ Compression uses gzip level 1 when UCI `compress` is on and JSON size ≥ `compr
 | Field | Notes |
 |-------|--------|
 | `sample_encoding` | Always `"dense"` on push as of api 18 (named object samples are **not** used on push) |
-| `sample_width` | Must equal `SAMPLE_WIDTH` for `schema_version` (125 for schema 12) |
+| `sample_width` | Must equal `SAMPLE_WIDTH` for `schema_version` (257 for schema 13, 125 for schema 12) |
 | `labels` | Shared string dictionary; RF/link/cost **label_idx** fields index into this array (`-1` / invalid → unused) |
 | `samples` | Array of int rows, each length `sample_width`, chronological |
 | `events` | Unchanged named objects (optional; empty if none) |
@@ -63,7 +63,7 @@ Compression uses gzip level 1 when UCI `compress` is on and JSON size ≥ `compr
 
 Ack response unchanged: `ok`, `ack_sample_seq`, `ack_event_seq`, optional `babel_monitor_update`, etc.
 
-## Dense sample layout (schema 12)
+## Dense sample layout (schema 13)
 
 Fixed-width int vector (same as the node’s in-RAM ring). Offsets:
 
@@ -99,8 +99,25 @@ Then:
 - **12 RF pairs** at index `41 + i*2`: `(label_idx, snr)` for `i < rf_count`
 - **12 link triples** at `41 + 24 + i*3`: `(label_idx, tx_delta, rx_delta)` for `i < link_count`
 - **12 cost pairs** at `41 + 24 + 36 + i*2`: `(label_idx, cost)` for `i < cost_count`
+- **12 RF detail records** (schema 13) at `125 + i*11`, record `i` belongs to RF pair `i` (same neighbor), valid for `i < rf_count`:
 
-`SAMPLE_HDR = 41`, `SAMPLE_WIDTH = 41 + 24 + 36 + 24 = 125`.
+| Offset | Field | Unit |
+|------:|-------|------|
+| 0 | `rev_snr` | dB (neighbor's SNR of us) |
+| 1 | `signal` | dBm |
+| 2 | `noise` | dBm (radio noise floor) |
+| 3 | `tx_mbps` ×10 | Mb/s |
+| 4 | `rx_mbps` ×10 | Mb/s |
+| 5 | `tx_mcs` | |
+| 6 | `rx_mcs` | |
+| 7 | `lq` | % (RX success) |
+| 8 | `rev_lq` | % (TX success, neighbor's LQ) |
+| 9 | `ping_ms` ×10 | ms |
+| 10 | `ping_q` | % (ping success) |
+
+`-32768` marks an unknown value. Signal, bitrates, LQ and ping come from LQM (`/tmp/lqm.info`); noise floor and MCS come from the newest line of AREDN's `/tmp/snrlog/<mac>` (updated once a minute).
+
+`SAMPLE_HDR = 41`, `RF_DETAIL_BASE = 41 + 24 + 36 + 24 = 125`, `SAMPLE_WIDTH = 125 + 12*11 = 257`.
 
 Unused RF/link/cost slots may be zero; only the first `*_count` entries are valid.
 
@@ -110,7 +127,7 @@ Unused RF/link/cost slots may be zero; only the first `*_count` entries are vali
 name = (label_idx >= 0 && label_idx < labels.length) ? labels[label_idx] : null
 ```
 
-Map RF → `{ [name]: snr }`, links → `{ [name]: [tx, rx] }`, costs → `{ [name]: cost }` as needed for storage/UI. Scalars map 1:1 from the table above.
+Map RF → `{ [name]: snr }`, RF detail → `rfx: { [name]: { rev_snr, signal, … } }` (×10 fields divided by 10, unknowns omitted), links → `{ [name]: [tx, rx] }`, costs → `{ [name]: cost }` as needed for storage/UI. Scalars map 1:1 from the table above.
 
 ## Why dense + gzip
 
@@ -120,5 +137,6 @@ Map RF → `{ [name]: snr }`, links → `{ [name]: [tx, rx] }`, costs → `{ [na
 
 ## Compatibility
 
+- api_version **19** push: rows grow to 257 ints; vaults should key the RF detail block off `len(row) >= 257` so 125-wide schema 12 rows still decode.
 - api_version **18** push: vaults must accept `sample_encoding: "dense"` and optional gzip.
 - Older monitors sent named `samples: [{…}]` without `sample_encoding`; vaults may keep a dual decoder during rollout.

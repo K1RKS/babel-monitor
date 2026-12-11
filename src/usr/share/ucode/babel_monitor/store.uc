@@ -2,12 +2,21 @@
  * In-RAM dense sample + event rings (no flash I/O).
  *
  * Samples live in one statically allocated flat int buffer:
- *   index i → offset i * SAMPLE_WIDTH (schema 12).
+ *   index i → offset i * SAMPLE_WIDTH (schema 13).
  * A rolling sample_head overwrites slots in place — never allocate/drop sample
  * vectors. RF/link/cost labels live once in store.labels; the buffer stores indices.
  * Wire/API expands to named fields on demand (never cached on the store).
  */
 import * as common from "babel_monitor.common";
+
+function roundInt(v)
+{
+    const n = +v;
+    if (n != n) {
+        return common.RF_NA;
+    }
+    return n < 0 ? int(n - 0.5) : int(n + 0.5);
+}
 
 function newEventSlot()
 {
@@ -73,7 +82,8 @@ export function createStore(sample_cap)
             cpu_peak_idle: null,
             cpu_peak_pct: 0,
             mem_total_kb: null,
-            wg_xfer: {}
+            wg_xfer: {},
+            snrlog: {}
         },
         live_neighbors: [],
         wg: {
@@ -164,7 +174,8 @@ function packedSeqAt(store, slot)
 
 /**
  * Write sample fields into flat buffer slot (in place).
- * Optional s.rf / s.links maps become label-index pairs/triples.
+ * Optional s.rf / s.links maps become label-index pairs/triples;
+ * s.rfx[name] (same keys as s.rf) fills the aligned RF detail record.
  */
 export function writeSampleSlot(store, slot, s)
 {
@@ -211,6 +222,9 @@ export function writeSampleSlot(store, slot, s)
 
     let rf_n = 0;
     const rf_base = o + common.SAMPLE_HDR;
+    const rfd_base = o + common.RF_DETAIL_BASE;
+    const rfd_w = common.RF_DETAIL_W;
+    const rfd_fields = common.RF_DETAIL_FIELDS;
     if (s.rf) {
         for (let name in s.rf) {
             if (rf_n >= common.RF_NEIGHBOR_CAP) {
@@ -222,6 +236,21 @@ export function writeSampleSlot(store, slot, s)
             }
             b[rf_base + rf_n * 2] = li;
             b[rf_base + rf_n * 2 + 1] = int(s.rf[name]);
+            const d = s.rfx ? s.rfx[name] : null;
+            const ro = rfd_base + rf_n * rfd_w;
+            for (let j = 0; j < rfd_w; j++) {
+                const f = rfd_fields[j];
+                const v = d ? d[f] : null;
+                if (v == null) {
+                    b[ro + j] = common.RF_NA;
+                }
+                else if (common.RF_DETAIL_X10[f]) {
+                    b[ro + j] = roundInt(v * 10);
+                }
+                else {
+                    b[ro + j] = roundInt(v);
+                }
+            }
             rf_n++;
         }
     }
@@ -229,6 +258,10 @@ export function writeSampleSlot(store, slot, s)
     for (let i = rf_n; i < common.RF_NEIGHBOR_CAP; i++) {
         b[rf_base + i * 2] = 0;
         b[rf_base + i * 2 + 1] = 0;
+        const ro = rfd_base + i * rfd_w;
+        for (let j = 0; j < rfd_w; j++) {
+            b[ro + j] = common.RF_NA;
+        }
     }
 
     let link_n = 0;
@@ -340,14 +373,37 @@ export function expandSampleAt(store, slot)
     const rf_n = int(b[o + 33] || 0);
     if (rf_n > 0) {
         const rf = {};
+        const rfx = {};
+        let rfx_n = 0;
         const rf_base = o + common.SAMPLE_HDR;
+        const rfd_base = o + common.RF_DETAIL_BASE;
+        const rfd_w = common.RF_DETAIL_W;
         for (let i = 0; i < rf_n && i < common.RF_NEIGHBOR_CAP; i++) {
             const name = labelAt(store, b[rf_base + i * 2]);
-            if (name !== "") {
-                rf[name] = b[rf_base + i * 2 + 1];
+            if (name === "") {
+                continue;
+            }
+            rf[name] = b[rf_base + i * 2 + 1];
+            const d = {};
+            let d_n = 0;
+            for (let j = 0; j < rfd_w; j++) {
+                const v = b[rfd_base + i * rfd_w + j];
+                if (v == null || v === common.RF_NA) {
+                    continue;
+                }
+                const f = common.RF_DETAIL_FIELDS[j];
+                d[f] = common.RF_DETAIL_X10[f] ? v / 10.0 : v;
+                d_n++;
+            }
+            if (d_n) {
+                rfx[name] = d;
+                rfx_n++;
             }
         }
         obj.rf = rf;
+        if (rfx_n) {
+            obj.rfx = rfx;
+        }
     }
 
     const link_n = int(b[o + 34] || 0);

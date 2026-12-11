@@ -16,7 +16,7 @@ pick_ring_size() {
 		echo 5m
 	elif [ "$avail_kb" -le 6144 ]; then
 		echo 1h
-	elif [ "$avail_kb" -le 30720 ]; then
+	elif [ "$avail_kb" -le 61440 ]; then
 		echo 4h
 	else
 		echo 24h
@@ -42,6 +42,15 @@ if [ -f /etc/config/babel-monitor ]; then
 			printf "\toption ring_size '%s'\n" "$size" >> /etc/config/babel-monitor
 		fi
 		logger -t babel-monitor "post-upgrade: set missing ring_size=$size (MemAvailable=${avail_kb}kB, deferred alloc)"
+	elif [ "$cur" = "24h" ] && [ "$(pick_ring_size)" != "24h" ]; then
+		# Schema 13 rows are ~2x wider; a 24h ring needs >60MB MemAvailable.
+		if command -v uci >/dev/null 2>&1; then
+			uci -q set babel-monitor.main.ring_size="4h"
+			uci -q commit babel-monitor
+		else
+			sed -i "s/option ring_size .*/option ring_size '4h'/" /etc/config/babel-monitor
+		fi
+		logger -t babel-monitor "post-upgrade: ring_size 24h → 4h (MemAvailable=${avail_kb}kB too low for schema 13 24h ring, deferred alloc)"
 	else
 		logger -t babel-monitor "post-upgrade: keep ring_size=$cur (deferred alloc)"
 	fi
