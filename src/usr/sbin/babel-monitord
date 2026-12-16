@@ -140,18 +140,35 @@ function parseUpdateOffer(obj)
     if (!obj) {
         return null;
     }
-    const u = obj.babel_monitor_update || obj.update || null;
+    /* Prefer bracket keys — some ucode builds are flaky with long dotted names. */
+    const u = obj["babel_monitor_update"] || obj.babel_monitor_update || obj.update || null;
     if (!u) {
         return null;
     }
-    let stable = parseOfferChannel(u.stable);
-    let nightly = parseOfferChannel(u.nightly);
+    let stable = null;
+    let nightly = null;
+    try {
+        stable = parseOfferChannel(u["stable"] || u.stable);
+    }
+    catch (e) {
+        stable = null;
+    }
+    try {
+        nightly = parseOfferChannel(u["nightly"] || u.nightly);
+    }
+    catch (e) {
+        nightly = null;
+    }
     /* Legacy single-offer object (no stable/nightly keys) */
     if (!stable && !nightly && (u.version || u.download_path || u.sha256)) {
-        const one = parseOfferChannel(u);
-        if (one) {
-            stable = one;
-            nightly = one;
+        try {
+            const one = parseOfferChannel(u);
+            if (one) {
+                stable = one;
+                nightly = one;
+            }
+        }
+        catch (e) {
         }
     }
     if (!stable && !nightly) {
@@ -391,16 +408,10 @@ function scheduleUpdate(ms)
 function syslogTailLines(limit)
 {
     const n = common.clampInt(limit, 10, 500, 100);
-    const p = fs.popen(sprintf("/sbin/logread -l %d 2>/dev/null", n), "r");
-    if (!p) {
-        return [];
-    }
-    const raw = p.read("all");
-    p.close();
-    if (raw == null || raw === "") {
-        return [];
-    }
-    const lines = split(replace(`${raw}`, /\r/g, ""), "\n");
+    const lines = common.popenReadLines(
+        ["/sbin/logread", "-l", sprintf("%d", n)],
+        common.POPEN_TIMEOUT_LOG_S
+    );
     const out = [];
     for (let i = 0; i < length(lines); i++) {
         if (length(trim(lines[i]))) {
@@ -414,12 +425,11 @@ function logMonitor(msg)
 {
     const line = sprintf("babel-monitord: %s", msg);
     print(line + "\n");
-    const p = fs.popen(sprintf("/usr/bin/logger -t babel-monitord '%s'",
-        replace(msg, /'/g, "")), "r");
-    if (p) {
-        p.read("all");
-        p.close();
-    }
+    /* Fire-and-forget — never block uloop on logger. */
+    uloop.process("/usr/bin/logger",
+        ["-t", "babel-monitord", replace(msg, /'/g, "")],
+        null,
+        () => {});
 }
 
 /**
@@ -533,16 +543,11 @@ function pushOneVault(vault, force_logs)
     rt.last_attempt_t = time();
 
     const helper = "/usr/share/babel_monitor/push-post.sh";
-    const sh = sprintf("/bin/sh %s '%s' '%s' '%s' '%s' '%s' '%s'",
-        helper,
-        replace(url, /'/g, ""),
-        replace(vault.token, /'/g, ""),
-        req, resp, codef, encoding);
-    const p = fs.popen(sh, "r");
-    if (p) {
-        p.read("all");
-        p.close();
-    }
+    /* Hard timeout around push-post (fetch already has -T 8) so a stuck
+     * uclient-fetch cannot freeze the control socket like Salem-AC3. */
+    common.popenReadAll([
+        "/bin/sh", helper, url, vault.token, req, resp, codef, encoding
+    ], common.POPEN_TIMEOUT_PUSH_S);
     rt.in_flight = false;
 
     let rc = 1;
@@ -565,9 +570,14 @@ function pushOneVault(vault, force_logs)
                     rt.last_error = j.error || "vault rejected";
                 }
                 else if (j) {
-                    const offer = parseUpdateOffer(j);
-                    if (offer) {
-                        setVaultOffer(vault.vault_id, offer);
+                    /* Isolate offer merge so a parse glitch cannot skip ack_* cursors. */
+                    try {
+                        const offer = parseUpdateOffer(j);
+                        if (offer) {
+                            setVaultOffer(vault.vault_id, offer);
+                        }
+                    }
+                    catch (eOffer) {
                     }
                     if (j.samples_ok === false) {
                         /* keep previous sample cursor */
@@ -734,12 +744,10 @@ function doPush()
 
 function fileSha256(path)
 {
-    const p = fs.popen(sprintf("sha256sum '%s' 2>/dev/null", replace(path, /'/g, "")), "r");
-    if (!p) {
-        return null;
-    }
-    const raw = trim(p.read("all") || "");
-    p.close();
+    const raw = trim(common.popenReadAll(
+        ["/usr/bin/sha256sum", path],
+        common.POPEN_TIMEOUT_DEFAULT_S
+    ));
     const m = match(raw, /^([0-9a-fA-F]{64})/);
     return m ? lc(m[1]) : null;
 }
@@ -780,16 +788,10 @@ function downloadApk(vault, offer)
     }
 
     const helper = "/usr/share/babel_monitor/fetch-apk.sh";
-    const sh = sprintf("/bin/sh %s '%s' '%s' '%s' '%s'",
-        helper,
-        replace(url, /'/g, ""),
-        replace(vault.token, /'/g, ""),
-        out, codef);
-    const p = fs.popen(sh, "r");
-    if (p) {
-        p.read("all");
-        p.close();
-    }
+    common.popenReadAll(
+        ["/bin/sh", helper, url, vault.token, out, codef],
+        common.POPEN_TIMEOUT_FETCH_S
+    );
     let rc = 1;
     const rawc = fs.readfile(codef);
     if (rawc != null && rawc !== "") {
@@ -952,15 +954,17 @@ function readSyslogLines(limit, filters)
 {
     const want = common.clampInt(limit, 1, 200, 50);
     const pull = length(filters) ? 500 : want;
+    const raw_lines = common.popenReadLines(
+        ["/sbin/logread", "-l", sprintf("%d", pull)],
+        common.POPEN_TIMEOUT_LOG_S
+    );
     const raw = [];
-    const p = fs.popen(sprintf("logread -l %d 2>/dev/null", pull));
-    if (!p) {
-        return raw;
+    for (let i = 0; i < length(raw_lines); i++) {
+        const line = trim(raw_lines[i]);
+        if (length(line)) {
+            push(raw, line);
+        }
     }
-    for (let line = p.read("line"); length(line); line = p.read("line")) {
-        push(raw, trim(line));
-    }
-    p.close();
 
     if (!length(filters)) {
         /* newest last — keep last want lines */
@@ -1034,15 +1038,7 @@ function parseFilterList(raw)
 function readDmesgLines(limit)
 {
     const want = common.clampInt(limit, 1, 200, 80);
-    const raw = [];
-    const p = fs.popen("dmesg 2>/dev/null");
-    if (!p) {
-        return raw;
-    }
-    for (let line = p.read("line"); length(line); line = p.read("line")) {
-        push(raw, replace(`${line}`, /\r?\n$/, ""));
-    }
-    p.close();
+    const raw = common.popenReadLines(["/bin/dmesg"], common.POPEN_TIMEOUT_LOG_S);
     if (length(raw) <= want) {
         return raw;
     }
@@ -1121,17 +1117,8 @@ function readBabelDumpLines()
 /** One-shot process table via busybox top -bn1 (not stored in the ring). */
 function readTopLines()
 {
-    const lines = [];
-    const p = fs.popen("top -bn1 2>/dev/null");
-    if (!p) {
-        return lines;
-    }
-    for (let line = p.read("line"); length(line); line = p.read("line")) {
-        /* Keep leading spaces so columns stay aligned */
-        push(lines, replace(`${line}`, /\r?\n$/, ""));
-    }
-    p.close();
-    return lines;
+    /* Keep leading spaces so columns stay aligned */
+    return common.popenReadLines(["/usr/bin/top", "-bn1"], common.POPEN_TIMEOUT_LOG_S);
 }
 
 /** Sort installed APK objects by name (case-sensitive, ascending). */

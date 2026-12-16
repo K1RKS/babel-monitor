@@ -13,6 +13,7 @@ chmod +x \
   src/usr/share/babel_monitor/defer-ring-apply.sh \
   src/usr/share/babel_monitor/push-post.sh \
   src/usr/share/babel_monitor/fetch-apk.sh \
+  src/usr/share/babel_monitor/run-timeout.sh \
   src/.post-install \
   src/.post-upgrade \
   src/.pre-deinstall \
@@ -20,7 +21,7 @@ chmod +x \
   tools/babel-monitor-poller
 python3 tools/mkapk.py \
   -n babel-monitor \
-  -v 0.1.99 \
+  -v 0.1.103 \
   -r r0 \
   -a noarch \
   -d src \

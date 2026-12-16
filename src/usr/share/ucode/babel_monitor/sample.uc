@@ -365,60 +365,61 @@ function readWgLive(store, lqm)
     const cap = common.WG_PEER_CAP;
 
     if (fs.access("/usr/bin/wg")) {
-        const w = fs.popen("/usr/bin/wg show all dump 2>/dev/null");
-        if (w) {
-            for (let line = w.read("line"); length(line); line = w.read("line")) {
-                const v = split(trim(line), /\t/);
-                if (!v || length(v) < 5) {
-                    continue;
-                }
-                const ifn = v[0];
-                /* Interface line: ifname priv pub listen_port fwmark (5 fields) */
-                if (length(v) < 9) {
-                    const lp = v[3] || "";
-                    if (lp !== "" && lp !== "off" && lp !== "(none)") {
-                        iface_ports[ifn] = lp;
-                    }
-                    continue;
-                }
-                /* Peer lines: ifname pubkey psk endpoint allowed hs rx tx keepalive (9 fields) */
-                const pubkey = v[1];
-                if (!pubkey || pubkey === "(none)") {
-                    continue;
-                }
-                const hs = int(v[5] || 0);
-                const rx = int(v[6] || 0);
-                const tx = int(v[7] || 0);
-                let endpoint = v[3] || "";
-                if (endpoint === "(none)") {
-                    endpoint = "";
-                }
-                let rx_rate = 0;
-                let tx_rate = 0;
-                const prev = prev_xfer[pubkey];
-                if (prev && prev.t && now > prev.t) {
-                    const dt = now - prev.t;
-                    rx_rate = int(max(0, rx - prev.rx) / dt);
-                    tx_rate = int(max(0, tx - prev.tx) / dt);
-                }
-                new_xfer[pubkey] = { rx: rx, tx: tx, t: now };
-                const listen_port = iface_ports[ifn] || "";
-                push(peers, {
-                    iface: ifn,
-                    pubkey: pubkey,
-                    endpoint: endpoint,
-                    listen_port: listen_port,
-                    last_handshake: hs,
-                    /* WG exposes no up flag — handshake age is the only signal (AREDN ≤300s). */
-                    live: (hs > 0 && hs + 300 > now) ? true : false,
-                    rx_bytes: rx,
-                    tx_bytes: tx,
-                    rx_rate_bps: rx_rate,
-                    tx_rate_bps: tx_rate,
-                    mtu: readIfaceMtu(ifn)
-                });
+        const wg_lines = common.popenReadLines(
+            ["/usr/bin/wg", "show", "all", "dump"],
+            common.POPEN_TIMEOUT_LOG_S
+        );
+        for (let wi = 0; wi < length(wg_lines); wi++) {
+            const line = wg_lines[wi];
+            const v = split(trim(line), /\t/);
+            if (!v || length(v) < 5) {
+                continue;
             }
-            w.close();
+            const ifn = v[0];
+            /* Interface line: ifname priv pub listen_port fwmark (5 fields) */
+            if (length(v) < 9) {
+                const lp = v[3] || "";
+                if (lp !== "" && lp !== "off" && lp !== "(none)") {
+                    iface_ports[ifn] = lp;
+                }
+                continue;
+            }
+            /* Peer lines: ifname pubkey psk endpoint allowed hs rx tx keepalive (9 fields) */
+            const pubkey = v[1];
+            if (!pubkey || pubkey === "(none)") {
+                continue;
+            }
+            const hs = int(v[5] || 0);
+            const rx = int(v[6] || 0);
+            const tx = int(v[7] || 0);
+            let endpoint = v[3] || "";
+            if (endpoint === "(none)") {
+                endpoint = "";
+            }
+            let rx_rate = 0;
+            let tx_rate = 0;
+            const prev = prev_xfer[pubkey];
+            if (prev && prev.t && now > prev.t) {
+                const dt = now - prev.t;
+                rx_rate = int(max(0, rx - prev.rx) / dt);
+                tx_rate = int(max(0, tx - prev.tx) / dt);
+            }
+            new_xfer[pubkey] = { rx: rx, tx: tx, t: now };
+            const listen_port = iface_ports[ifn] || "";
+            push(peers, {
+                iface: ifn,
+                pubkey: pubkey,
+                endpoint: endpoint,
+                listen_port: listen_port,
+                last_handshake: hs,
+                /* WG exposes no up flag — handshake age is the only signal (AREDN ≤300s). */
+                live: (hs > 0 && hs + 300 > now) ? true : false,
+                rx_bytes: rx,
+                tx_bytes: tx,
+                rx_rate_bps: rx_rate,
+                tx_rate_bps: tx_rate,
+                mtu: readIfaceMtu(ifn)
+            });
         }
     }
     if (store && store.last) {
@@ -623,16 +624,16 @@ function resolveIdentity()
     }
 
     if (!node_id) {
-        const p = fs.popen("ip -4 -o addr show scope global 2>/dev/null");
-        if (p) {
-            for (let line = p.read("line"); length(line); line = p.read("line")) {
-                const m = match(line, /inet (10\.[0-9.]+)/);
-                if (m) {
-                    node_id = m[1];
-                    break;
-                }
+        const ip_lines = common.popenReadLines(
+            ["/sbin/ip", "-4", "-o", "addr", "show", "scope", "global"],
+            common.POPEN_TIMEOUT_LOG_S
+        );
+        for (let i = 0; i < length(ip_lines); i++) {
+            const m = match(ip_lines[i], /inet (10\.[0-9.]+)/);
+            if (m) {
+                node_id = m[1];
+                break;
             }
-            p.close();
         }
     }
 

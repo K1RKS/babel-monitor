@@ -1,12 +1,24 @@
 /**
  * babel-monitor common helpers
  */
+import * as fs from "fs";
 import * as math from "math";
 
 export function packageVersion()
 {
-    return "0.1.99-r0";
+    return "0.1.103-r0";
 };
+
+/** Hard-timeout wrapper path (closes inherited fds, kills hung children). */
+export const RUN_TIMEOUT_SH = "/usr/share/babel_monitor/run-timeout.sh";
+/** Default popen watchdog (seconds). */
+export const POPEN_TIMEOUT_DEFAULT_S = 8;
+/** logread / dmesg / top / wg / ip — keep short so the control socket stays live. */
+export const POPEN_TIMEOUT_LOG_S = 5;
+/** push-post.sh (uclient-fetch -T 8) with slack. */
+export const POPEN_TIMEOUT_PUSH_S = 20;
+/** fetch-apk.sh (uclient-fetch -T 60) with slack. */
+export const POPEN_TIMEOUT_FETCH_S = 75;
 
 /**
  * Public CGI/JSON wire contract for central pollers.
@@ -273,11 +285,12 @@ export function bootIdNew()
 export function parsePackageVersion(v)
 {
     const s = trim(`${v || ""}`);
-    const m = match(s, /^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-r([0-9]+))?$/);
+    /* ucode regex has no (?:...) non-capturing groups — use a real capture. */
+    const m = match(s, /^([0-9]+)\.([0-9]+)\.([0-9]+)(-r([0-9]+))?$/);
     if (!m) {
         return null;
     }
-    return [ int(m[1]), int(m[2]), int(m[3]), int(m[4] != null ? m[4] : 0) ];
+    return [ int(m[1]), int(m[2]), int(m[3]), int(m[5] != null ? m[5] : 0) ];
 };
 
 /** Negative / 0 / positive like strcmp for package versions. */
@@ -319,4 +332,64 @@ export function normalizeUpdateTrack(v)
         return "nightly";
     }
     return "stable";
+};
+
+/** Shell-safe single-quoted string (no eval). */
+export function shellSingleQuote(s)
+{
+    return "'" + replace(`${s}`, /'/g, "'\\''") + "'";
+};
+
+/**
+ * Build: run-timeout.sh SEC arg0 arg1 ...
+ * argv must be a non-empty string array (executable first).
+ */
+export function runTimeoutCmd(timeout_s, argv)
+{
+    const t = clampInt(timeout_s, 1, 300, POPEN_TIMEOUT_DEFAULT_S);
+    if (!argv || !length(argv)) {
+        return sprintf("%s %d /bin/false", RUN_TIMEOUT_SH, t);
+    }
+    let cmd = sprintf("%s %d", RUN_TIMEOUT_SH, t);
+    for (let i = 0; i < length(argv); i++) {
+        cmd += " " + shellSingleQuote(`${argv[i]}`);
+    }
+    return cmd;
+};
+
+/**
+ * Timed popen of argv; returns full stdout string ("" on failure / empty).
+ * Use for any external command that could hang and otherwise freeze uloop.
+ */
+export function popenReadAll(argv, timeout_s)
+{
+    const p = fs.popen(runTimeoutCmd(timeout_s, argv), "r");
+    if (!p) {
+        return "";
+    }
+    const raw = p.read("all");
+    p.close();
+    if (raw == null || raw === "") {
+        return "";
+    }
+    return `${raw}`;
+};
+
+/** Timed popen; returns lines with trailing CR stripped (keeps blanks). */
+export function popenReadLines(argv, timeout_s)
+{
+    const raw = popenReadAll(argv, timeout_s);
+    if (raw === "") {
+        return [];
+    }
+    const parts = split(replace(raw, /\r/g, ""), "\n");
+    /* Drop the empty slot from a trailing newline only. */
+    if (length(parts) && parts[length(parts) - 1] === "") {
+        const out = [];
+        for (let i = 0; i < length(parts) - 1; i++) {
+            push(out, parts[i]);
+        }
+        return out;
+    }
+    return parts;
 };

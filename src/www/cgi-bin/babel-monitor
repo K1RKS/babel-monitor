@@ -168,17 +168,20 @@ function downloadHeaders(filename)
     print("Access-Control-Allow-Origin: *\r\n\r\n");
 }
 
-function streamPopen(cmd)
+function streamPopen(argv, timeout_s)
 {
-    const p = fs.popen(cmd);
-    if (!p) {
+    /* argv: string array — run under hard timeout so a hung logread cannot
+     * pin a uhttpd worker (max_requests is small on AREDN). */
+    const t = timeout_s != null ? timeout_s : 30;
+    const raw = common.popenReadAll(argv, t);
+    if (raw === "") {
         print("(unavailable)\n");
         return;
     }
-    for (let chunk = p.read(8192); length(chunk); chunk = p.read(8192)) {
-        print(chunk);
+    print(raw);
+    if (!match(raw, /\n$/)) {
+        print("\n");
     }
-    p.close();
 }
 
 function streamFile(path)
@@ -222,7 +225,7 @@ function handleDownload(source)
     if (src === "syslog") {
         downloadHeaders(downloadFilename("syslog", "txt"));
         /* Full logread ring — no -l, no filters */
-        streamPopen("logread 2>/dev/null");
+        streamPopen(["/sbin/logread"], 30);
         exit(0);
     }
     if (src === "lqm") {
@@ -232,7 +235,7 @@ function handleDownload(source)
     }
     if (src === "dmesg") {
         downloadHeaders(downloadFilename("dmesg", "txt"));
-        streamPopen("dmesg 2>/dev/null");
+        streamPopen(["/bin/dmesg"], 15);
         exit(0);
     }
     if (src === "dumps") {
