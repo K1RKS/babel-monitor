@@ -166,6 +166,7 @@ Open `http://<node>/babel-monitor/` — live neighbors, KPIs, routing events, an
   build.sh / tools/mkapk.py / README.md
   docs/babel-vault-update-api.md
   docs/babel-vault-push-ingest.md
+  docs/vault-continuous-logs-request.md
   tools/babel-monitor-poller
   src/
     etc/init.d/babel-monitor
