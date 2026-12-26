@@ -1,6 +1,6 @@
 # babel-vault ↔ babel-monitor update & multi-vault API
 
-Wire contract: **api_version 18** (babel-monitor package ≥ 0.1.98).
+Wire contract: **api_version 20** (babel-monitor package ≥ 0.1.104).
 
 Cleartext HTTP only (`http://…`). Same Bearer token as push ingest.
 
@@ -25,6 +25,7 @@ Upserts one vault session (does **not** remove others).
   "interval_s": 10,
   "include_events": true,
   "include_logs": false,
+  "log_sources": ["syslog"],
   "babel_monitor_update": {
     "stable": {
       "version": "0.1.90-r0",
@@ -50,6 +51,8 @@ Upserts one vault session (does **not** remove others).
 | `vault_name` | recommended | Human label; used to derive `vault_id` if omitted |
 | `vault_id` | optional | Stable id; default = sanitized `vault_name` or hash of `callback_base` |
 | `ingest_path` | optional | Default `/api/ingest/v1` |
+| `include_logs` | optional | Default false. When true, interval POSTs include new log lines |
+| `log_sources` | optional | JSON array or comma list: `syslog`, `dmesg`, `lqm`, `dumps`. Default `["syslog"]`. Continuous path uses only `syslog`/`dmesg`; `lqm`/`dumps` are flush-only. Persisted as a space-separated UCI list |
 | `babel_monitor_update` | optional | Stable and/or nightly APK offers (see below) |
 
 Response includes `vault_id` and `push.vaults[]` / `push.active_count` / `push.update`.
@@ -185,7 +188,7 @@ Exposed on `?api=meta` / live `meta.update` / `push.update`:
 When on and the **selected track** has a newer offer:
 
 1. Logs the start (`logger -t babel-monitord`)
-2. Forces one push to the source vault **with a recent syslog tail** in `logs`
+2. Flushes remaining samples, events, and logs to armed vaults (same full flush as stop/pre-update)
 3. Downloads that track’s APK (up to **5** attempts, with backoff)
 4. Verifies **sha256** (and optional size)
 5. Runs `apk add --allow-untrusted` detached
@@ -216,14 +219,16 @@ babel-monitor -auto-update on|off
 babel-monitor -update-track stable|nightly
 ```
 
-## Push batch notes (api_version 18)
+## Push batch notes (api_version 20)
 
 Node → vault ingest POST uses **dense** sample rows (`sample_encoding: "dense"`) and may set `Content-Encoding: gzip`. Full layout: [`babel-vault-push-ingest.md`](babel-vault-push-ingest.md).
 
 Also may include:
 
 - `vault_id` / `vault_name`
-- `logs`: `null` or string array (syslog lines) when `include_logs` or a forced pre-update push
+- `logs`: `null` or api 20 chunk objects (`source`, `lines`, cursors) for new `syslog`/`dmesg` lines when `include_logs`; flush may also attach `lqm`/`dumps` snapshots
+- Register `log_sources` selects continuous sources (default syslog). Catch-up: `?api=logs&since=`
+- Re-register resets that vault’s sample/event seq and in-RAM log cursors
 
 ## Compatibility
 

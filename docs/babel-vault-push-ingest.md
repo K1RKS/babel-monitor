@@ -1,6 +1,6 @@
-# babel-monitor → babel-vault ingest (api_version 19)
+# babel-monitor → babel-vault ingest (api_version 20)
 
-Package ≥ **0.1.99-r0** (schema 13). api 18 / schema 12 (0.1.98) rows are 125 wide and lack the RF detail block. Cleartext HTTP only.
+Package ≥ **0.1.104-r0** (schema 13). api 18 / schema 12 (0.1.98) rows are 125 wide and lack the RF detail block. api 19 packages sent a repeating last-200 syslog `string[]` when `include_logs` was set. Cleartext HTTP only.
 
 The node POSTs batches to `{callback_base}{ingest_path}` with:
 
@@ -18,9 +18,9 @@ Compression uses gzip level 1 when UCI `compress` is on and JSON size ≥ `compr
 
 ```json
 {
-  "api_version": 19,
+  "api_version": 20,
   "schema_version": 13,
-  "package_version": "0.1.99-r0",
+  "package_version": "0.1.104-r0",
   "sample_encoding": "dense",
   "sample_width": 257,
   "mac": "…",
@@ -59,9 +59,32 @@ Compression uses gzip level 1 when UCI `compress` is on and JSON size ≥ `compr
 | `labels` | Shared string dictionary; RF/link/cost **label_idx** fields index into this array (`-1` / invalid → unused) |
 | `samples` | Array of int rows, each length `sample_width`, chronological |
 | `events` | Unchanged named objects (optional; empty if none) |
-| `logs` | `null` or string[] (syslog lines) when vault registered `include_logs` or pre-update flush |
+| `logs` | `null`, or api 20 chunk objects (below) when the vault registered `include_logs` and there are new `syslog`/`dmesg` lines. Pre-stop / pre-update flush may also send remaining lines plus `lqm` / `dumps` snapshots even if `include_logs` is false |
 
-Ack response unchanged: `ok`, `ack_sample_seq`, `ack_event_seq`, optional `babel_monitor_update`, etc.
+### Log chunks (api_version 20)
+
+Interval POSTs send **deltas only** (lines after the last acked cursor for this `boot_id`). Caps: 200 lines and ~32 KiB uncompressed text per interval; leftover lines wait for the next POST.
+
+```json
+"logs": [
+  {
+    "source": "syslog",
+    "boot_id": "…",
+    "cursor_before": "<opaque or empty>",
+    "cursor_after": "<opaque>",
+    "gap": false,
+    "lines": ["Sat Dec 26 14:53:15 2026 kern.warn kernel: …"]
+  }
+]
+```
+
+- Omit a source when it has no new lines. Rely on outer `Content-Encoding: gzip`; do not nest gzip-base64 in continuous chunks.
+- Cursor is the last full line text (opaque to the vault). `gap: true` when that line is no longer in the node ring.
+- Continuous sources: `syslog`, `dmesg` (`log_sources` on register; default `["syslog"]`). `lqm` / `dumps` appear on flush snapshots only.
+
+Ack: `ok`, `ack_sample_seq`, `ack_event_seq`, optional `logs_ok: false`, optional `ack_log_cursors` `{ "syslog": "…", "dmesg": "…" }`, optional `babel_monitor_update`. If the vault omits `ack_log_cursors`, the node advances log cursors on HTTP 200 + `ok` so this package can ship before vault ACK support. If `logs_ok` is false, log cursors stay put.
+
+Vault catch-up when push is down: `GET /cgi-bin/babel-monitor?api=logs&source=syslog&since=<cursor>&limit=1000` (also `dmesg`). Response adds `since`, `cursor`, `gap`.
 
 ## Dense sample layout (schema 13)
 
@@ -137,6 +160,7 @@ Map RF → `{ [name]: snr }`, RF detail → `rfx: { [name]: { rev_snr, signal, �
 
 ## Compatibility
 
-- api_version **19** push: rows grow to 257 ints; vaults should key the RF detail block off `len(row) >= 257` so 125-wide schema 12 rows still decode.
+- api_version **20** push: `logs` is `null` or chunk objects (`source` + `lines` + cursors), not a repeating syslog `string[]`.
+- api_version **19** push: rows grow to 257 ints; vaults should key the RF detail block off `len(row) >= 257` so 125-wide schema 12 rows still decode. `logs` was `string[]` of the last 200 syslog lines.
 - api_version **18** push: vaults must accept `sample_encoding: "dense"` and optional gzip.
 - Older monitors sent named `samples: [{…}]` without `sample_encoding`; vaults may keep a dual decoder during rollout.

@@ -19,6 +19,7 @@ function usage()
     print("  -ring-size <size>  Sample ring: none|5m|30m|1h|4h|24h\n");
     print("  -auto-update <val> Auto-install vault APK offers: 1|0|on|off (default off)\n");
     print("  -update-track <t>  Update channel: stable|nightly (default stable)\n");
+    print("  -flush-vaults      Push remaining samples/events/logs to armed vaults\n");
     print("\n");
     print("Settings apply immediately via the control socket and persist to UCI.\n");
     print(sprintf("Package %s\n", common.packageVersion()));
@@ -67,11 +68,16 @@ function printStatus(resp)
 }
 
 let show_help = false;
+let flush_vaults = false;
 const sets = {};
 for (let i = 0; i < length(ARGV); i++) {
     const a = ARGV[i];
     if (a === "-h" || a === "--help") {
         show_help = true;
+        continue;
+    }
+    if (a === "-flush-vaults" || a === "--flush-vaults") {
+        flush_vaults = true;
         continue;
     }
     const flags = {
@@ -117,6 +123,16 @@ for (let i = 0; i < length(ARGV); i++) {
 if (show_help) {
     usage();
     exit(0);
+}
+
+if (flush_vaults) {
+    const r = client.query("flush-vaults");
+    if (!r) {
+        print("babel-monitord is not running (cannot flush vaults).\n");
+        exit(1);
+    }
+    print(sprintf("%J\n", r));
+    exit(r.ok === false ? 1 : 0);
 }
 
 if (length(sets)) {

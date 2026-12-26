@@ -48,6 +48,46 @@ export function defaults()
     };
 };
 
+const LOG_SOURCE_OK = { syslog: true, dmesg: true, lqm: true, dumps: true };
+
+/**
+ * Normalize log_sources from a JSON array, comma list, or space-separated UCI
+ * value. Unknown names are dropped. Empty / omitted → ["syslog"].
+ */
+export function normalizeLogSources(raw)
+{
+    const out = [];
+    const seen = {};
+    let parts = [];
+    if (raw == null || raw === "") {
+        return [ "syslog" ];
+    }
+    if (type(raw) === "array") {
+        parts = raw;
+    }
+    else {
+        const s = replace(`${raw}`, /,/g, " ");
+        parts = split(s, " ");
+    }
+    for (let i = 0; i < length(parts); i++) {
+        const n = lc(trim(`${parts[i]}`));
+        if (!n || !LOG_SOURCE_OK[n] || seen[n]) {
+            continue;
+        }
+        seen[n] = true;
+        push(out, n);
+    }
+    if (!length(out)) {
+        return [ "syslog" ];
+    }
+    return out;
+};
+
+export function logSourcesUci(sources)
+{
+    return join(" ", normalizeLogSources(sources));
+};
+
 function emptyVault()
 {
     return {
@@ -58,7 +98,8 @@ function emptyVault()
         token: "",
         interval_s: 10,
         include_events: true,
-        include_logs: false
+        include_logs: false,
+        log_sources: [ "syslog" ]
     };
 };
 
@@ -153,6 +194,7 @@ export function loadConfig()
             v.interval_s = common.clampInt(s.interval_s, 5, 300, cfg.sample_interval);
             v.include_events = common.parseBool(s.include_events, true);
             v.include_logs = common.parseBool(s.include_logs, false);
+            v.log_sources = normalizeLogSources(s.log_sources);
             if (!length(v.vault_id)) {
                 v.vault_id = makeVaultId(v.vault_name, v.callback_base);
             }
@@ -204,7 +246,8 @@ export function saveConfig(cfg)
             `\toption token '${uciEsc(v.token)}'\n` +
             `\toption interval_s '${v.interval_s || cfg.sample_interval}'\n` +
             `\toption include_events '${v.include_events ? "on" : "off"}'\n` +
-            `\toption include_logs '${v.include_logs ? "on" : "off"}'\n`;
+            `\toption include_logs '${v.include_logs ? "on" : "off"}'\n` +
+            `\toption log_sources '${uciEsc(logSourcesUci(v.log_sources))}'\n`;
     }
 
     fs.writefile(UCI_PATH, body);
@@ -245,6 +288,7 @@ export function upsertVault(cfg, vault)
     v.interval_s = common.clampInt(vault.interval_s, 5, 300, cfg.sample_interval);
     v.include_events = vault.include_events == null ? true : !!vault.include_events;
     v.include_logs = vault.include_logs == null ? false : !!vault.include_logs;
+    v.log_sources = normalizeLogSources(vault.log_sources);
     v.vault_name = trim(vault.vault_name || "");
     v.vault_id = trim(vault.vault_id || "") || makeVaultId(v.vault_name, v.callback_base);
 

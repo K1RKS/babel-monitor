@@ -6,7 +6,7 @@ import * as math from "math";
 
 export function packageVersion()
 {
-    return "0.1.103-r0";
+    return "0.1.104-r0";
 };
 
 /** Hard-timeout wrapper path (closes inherited fds, kills hung children). */
@@ -17,6 +17,19 @@ export const POPEN_TIMEOUT_DEFAULT_S = 8;
 export const POPEN_TIMEOUT_LOG_S = 5;
 /** push-post.sh (uclient-fetch -T 8) with slack. */
 export const POPEN_TIMEOUT_PUSH_S = 20;
+/** Flush POST during stop/pre-update: shorter than the interval push timeout. */
+export const POPEN_TIMEOUT_FLUSH_S = 7;
+/** uclient-fetch -T for flush POSTs. */
+export const FETCH_TIMEOUT_FLUSH_S = 4;
+/** Wall-clock budget for flush-vaults (stop_service / pre-update). */
+export const FLUSH_TOTAL_S = 8;
+/** Continuous log push caps (interval path). */
+export const LOG_PUSH_MAX_LINES = 200;
+export const LOG_PUSH_MAX_BYTES = 32768;
+/** Flush log caps (syslog+dmesg combined, then snapshots). */
+export const LOG_FLUSH_MAX_LINES = 1000;
+export const LOG_FLUSH_MAX_BYTES = 98304;
+export const LOG_DUMPS_FLUSH_MAX_BYTES = 81920;
 /** fetch-apk.sh (uclient-fetch -T 60) with slack. */
 export const POPEN_TIMEOUT_FETCH_S = 75;
 
@@ -25,7 +38,7 @@ export const POPEN_TIMEOUT_FETCH_S = 75;
  * Bump when endpoints, query params, or response fields change in a way
  * that clients must adapt (independent of SCHEMA_VERSION / packageVersion).
  */
-export const API_VERSION = 19;
+export const API_VERSION = 20;
 /** Update channel: stable (default) or nightly. */
 export const UPDATE_TRACK_IDS = [ "stable", "nightly" ];
 /** Node push: continuous failure window before disarm (seconds). */

@@ -55,7 +55,11 @@ function newVaultRt()
         since_seq: 0,
         events_since_seq: 0,
         stopped: false,
-        next_due_t: 0
+        next_due_t: 0,
+        log_cursors: { syslog: "", dmesg: "" },
+        saw_ack_log_cursors: false,
+        last_push_more: false,
+        flush_snapshots_done: false
     };
 }
 
@@ -308,6 +312,11 @@ function vaultStatusObj(vault)
         interval_s: vault.interval_s || cfg.sample_interval,
         include_events: !!vault.include_events,
         include_logs: !!vault.include_logs,
+        log_sources: configlib.normalizeLogSources(vault.log_sources),
+        log_cursors: {
+            syslog: (rt.log_cursors && rt.log_cursors.syslog) || "",
+            dmesg: (rt.log_cursors && rt.log_cursors.dmesg) || ""
+        },
         since_seq: rt.since_seq,
         events_since_seq: rt.events_since_seq,
         last_attempt_t: rt.last_attempt_t || null,
@@ -405,20 +414,324 @@ function scheduleUpdate(ms)
     }
 }
 
-function syslogTailLines(limit)
+function nonemptyLogLines(raw_lines)
 {
-    const n = common.clampInt(limit, 10, 500, 100);
-    const lines = common.popenReadLines(
-        ["/sbin/logread", "-l", sprintf("%d", n)],
-        common.POPEN_TIMEOUT_LOG_S
-    );
     const out = [];
-    for (let i = 0; i < length(lines); i++) {
-        if (length(trim(lines[i]))) {
-            push(out, lines[i]);
+    for (let i = 0; i < length(raw_lines); i++) {
+        if (length(trim(raw_lines[i]))) {
+            push(out, raw_lines[i]);
         }
     }
     return out;
+}
+
+/** Full syslog ring (timeout-bounded). Used for delta match + vault catch-up. */
+function readSyslogRing()
+{
+    return nonemptyLogLines(common.popenReadLines(
+        ["/sbin/logread"],
+        common.POPEN_TIMEOUT_LOG_S
+    ));
+}
+
+/** Full dmesg ring (timeout-bounded). */
+function readDmesgRing()
+{
+    return nonemptyLogLines(common.popenReadLines(
+        ["/bin/dmesg"],
+        common.POPEN_TIMEOUT_LOG_S
+    ));
+}
+
+/**
+ * Locate cursor in ring. Match from the end (last occurrence).
+ * Returns start index of lines after the cursor, plus gap if missing.
+ */
+function sliceAfterCursor(ring, cursor)
+{
+    const cur = cursor || "";
+    if (!length(cur)) {
+        return { gap: false, start: 0 };
+    }
+    for (let i = length(ring) - 1; i >= 0; i--) {
+        if (ring[i] === cur) {
+            return { gap: false, start: i + 1 };
+        }
+    }
+    return { gap: true, start: 0 };
+}
+
+function takeLogSlice(lines, start, max_lines, max_bytes)
+{
+    const out = [];
+    let bytes = 0;
+    for (let i = start; i < length(lines); i++) {
+        if (max_lines > 0 && length(out) >= max_lines) {
+            break;
+        }
+        const add = length(lines[i]) + 1;
+        if (length(out) && max_bytes > 0 && (bytes + add) > max_bytes) {
+            break;
+        }
+        push(out, lines[i]);
+        bytes += add;
+    }
+    return out;
+}
+
+function capLinesBytes(lines, max_bytes)
+{
+    const out = [];
+    let bytes = 0;
+    for (let i = 0; i < length(lines); i++) {
+        const add = length(lines[i]) + 1;
+        if (length(out) && max_bytes > 0 && (bytes + add) > max_bytes) {
+            push(out, "… truncated");
+            return out;
+        }
+        push(out, lines[i]);
+        bytes += add;
+    }
+    return out;
+}
+
+function logChunkBytes(lines)
+{
+    let bytes = 0;
+    for (let i = 0; i < length(lines); i++) {
+        bytes += length(lines[i]) + 1;
+    }
+    return bytes;
+}
+
+function makeDeltaLogChunk(source, ring, cursor, max_lines, max_bytes)
+{
+    const sl = sliceAfterCursor(ring, cursor || "");
+    const slice = takeLogSlice(ring, sl.start, max_lines, max_bytes);
+    if (!length(slice)) {
+        return { chunk: null, used_lines: 0, used_bytes: 0, more: false };
+    }
+    const more = (sl.start + length(slice)) < length(ring);
+    return {
+        chunk: {
+            source: source,
+            boot_id: store.boot_id,
+            cursor_before: sl.gap ? (length(ring) ? ring[0] : "") : (cursor || ""),
+            cursor_after: slice[length(slice) - 1],
+            gap: sl.gap,
+            lines: slice
+        },
+        used_lines: length(slice),
+        used_bytes: logChunkBytes(slice),
+        more: more
+    };
+}
+
+function vaultContinuousSources(vault)
+{
+    const out = [];
+    if (!vault.include_logs) {
+        return out;
+    }
+    const srcs = configlib.normalizeLogSources(vault.log_sources);
+    for (let i = 0; i < length(srcs); i++) {
+        if (srcs[i] === "syslog" || srcs[i] === "dmesg") {
+            push(out, srcs[i]);
+        }
+    }
+    return out;
+}
+
+function ensureLogCursors(rt)
+{
+    if (!rt.log_cursors) {
+        rt.log_cursors = { syslog: "", dmesg: "" };
+    }
+    return rt.log_cursors;
+}
+
+function resetLogCursors(rt)
+{
+    rt.log_cursors = { syslog: "", dmesg: "" };
+    rt.saw_ack_log_cursors = false;
+}
+
+/**
+ * Gather syslog/dmesg deltas after per-vault RAM cursors.
+ * sources: ["syslog","dmesg"] subset. Empty ring from timeout → no chunk.
+ */
+function gatherDeltaLogChunks(vault, sources, max_lines, max_bytes)
+{
+    const rt = ensureVaultRt(vault.vault_id);
+    const cursors = ensureLogCursors(rt);
+    const chunks = [];
+    let used_lines = 0;
+    let used_bytes = 0;
+    let more = false;
+    for (let i = 0; i < length(sources); i++) {
+        const src = sources[i];
+        const remain_lines = max_lines - used_lines;
+        const remain_bytes = max_bytes - used_bytes;
+        if (remain_lines <= 0 || remain_bytes <= 0) {
+            more = true;
+            break;
+        }
+        let ring = [];
+        if (src === "syslog") {
+            ring = readSyslogRing();
+        }
+        else if (src === "dmesg") {
+            ring = readDmesgRing();
+        }
+        else {
+            continue;
+        }
+        const taken = makeDeltaLogChunk(
+            src, ring, cursors[src] || "", remain_lines, remain_bytes
+        );
+        if (taken.chunk) {
+            push(chunks, taken.chunk);
+            used_lines += taken.used_lines;
+            used_bytes += taken.used_bytes;
+        }
+        if (taken.more) {
+            more = true;
+        }
+    }
+    return {
+        chunks: length(chunks) ? chunks : null,
+        more: more
+    };
+}
+
+function appendFlushDumpSection(out, title, dump_lines)
+{
+    push(out, "=== " + title + " ===");
+    if (!dump_lines) {
+        push(out, "(unavailable)");
+        push(out, "");
+        return;
+    }
+    for (let i = 0; i < length(dump_lines); i++) {
+        if (dump_lines[i] === "") {
+            continue;
+        }
+        push(out, dump_lines[i]);
+    }
+    push(out, "");
+}
+
+function readFlushDumpLines()
+{
+    const out = [];
+    appendFlushDumpSection(out, "dump-neighbors", samplelib.babelDumpCmd("dump-neighbors"));
+    appendFlushDumpSection(out, "dump-routable-neighbors",
+        samplelib.babelDumpCmd("dump-routable-neighbors"));
+    appendFlushDumpSection(out, "dump-installed-routes",
+        samplelib.babelDumpCmd("dump-installed-routes"));
+    return capLinesBytes(out, common.LOG_DUMPS_FLUSH_MAX_BYTES);
+}
+
+function readFlushLqmLines()
+{
+    const raw = fs.readfile("/tmp/lqm.info");
+    if (!raw || raw === "") {
+        return [];
+    }
+    try {
+        return [ sprintf("%.J", json(raw)) ];
+    }
+    catch (e) {
+        return nonemptyLogLines(split(replace(`${raw}`, /\r$/, ""), "\n"));
+    }
+}
+
+function snapshotLogChunk(source, lines)
+{
+    if (!length(lines)) {
+        return null;
+    }
+    return {
+        source: source,
+        boot_id: store.boot_id,
+        cursor_before: "",
+        cursor_after: lines[length(lines) - 1],
+        gap: false,
+        lines: lines
+    };
+}
+
+/** Flush logs: remaining syslog/dmesg plus optional lqm/dumps snapshots. */
+function gatherFlushLogChunks(vault, snapshots)
+{
+    const delta = gatherDeltaLogChunks(
+        vault, [ "syslog", "dmesg" ],
+        common.LOG_FLUSH_MAX_LINES, common.LOG_FLUSH_MAX_BYTES
+    );
+    const chunks = [];
+    if (delta.chunks) {
+        for (let i = 0; i < length(delta.chunks); i++) {
+            push(chunks, delta.chunks[i]);
+        }
+    }
+    if (snapshots) {
+        const lqm = snapshotLogChunk("lqm", readFlushLqmLines());
+        if (lqm) {
+            push(chunks, lqm);
+        }
+        const dumps = snapshotLogChunk("dumps", readFlushDumpLines());
+        if (dumps) {
+            push(chunks, dumps);
+        }
+    }
+    return {
+        chunks: length(chunks) ? chunks : null,
+        more: delta.more
+    };
+}
+
+function sentLogCursors(chunks)
+{
+    const out = {};
+    if (!chunks) {
+        return out;
+    }
+    for (let i = 0; i < length(chunks); i++) {
+        const c = chunks[i];
+        if (c && (c.source === "syslog" || c.source === "dmesg") && c.cursor_after) {
+            out[c.source] = c.cursor_after;
+        }
+    }
+    return out;
+}
+
+function applyLogAck(rt, j, http_ok, sent)
+{
+    if (!http_ok) {
+        return;
+    }
+    const cursors = ensureLogCursors(rt);
+    if (j && j.logs_ok === false) {
+        return;
+    }
+    if (j && j.ack_log_cursors) {
+        rt.saw_ack_log_cursors = true;
+        const ack = j.ack_log_cursors;
+        if (ack.syslog != null && `${ack.syslog}` !== "") {
+            cursors.syslog = `${ack.syslog}`;
+        }
+        if (ack.dmesg != null && `${ack.dmesg}` !== "") {
+            cursors.dmesg = `${ack.dmesg}`;
+        }
+        return;
+    }
+    /* Vault has not shipped ack_log_cursors yet: HTTP 200 + ok advances locally. */
+    if (sent.syslog) {
+        cursors.syslog = sent.syslog;
+    }
+    if (sent.dmesg) {
+        cursors.dmesg = sent.dmesg;
+    }
 }
 
 function logMonitor(msg)
@@ -433,13 +746,15 @@ function logMonitor(msg)
 }
 
 /**
- * Push one vault. force_logs: include syslog even if vault.include_logs is off
- * and send even when there are no new samples/events.
- * Returns true on HTTP OK.
+ * Push one vault.
+ * flush: remaining samples/events + remaining logs + lqm/dumps snapshots,
+ * even when include_logs is false. Shorter HTTP timeout; no 30m disarm.
+ * Returns true on HTTP OK or when there was nothing to send.
  */
-function pushOneVault(vault, force_logs)
+function pushOneVault(vault, flush)
 {
     const rt = ensureVaultRt(vault.vault_id);
+    rt.last_push_more = false;
     if (rt.stopped || !length(vault.callback_base) || !length(vault.token)) {
         return false;
     }
@@ -453,7 +768,7 @@ function pushOneVault(vault, force_logs)
     }
 
     samplelib.refreshIdentity(store);
-    const limit = cfg.sync_limit;
+    const limit = flush ? 2000 : cfg.sync_limit;
     const sr = storelib.syncDenseSamples(store, rt.since_seq, limit);
     let next_seq = rt.since_seq;
     if (length(sr.samples)) {
@@ -462,24 +777,47 @@ function pushOneVault(vault, force_logs)
     }
     let events = [];
     let next_ev = rt.events_since_seq;
-    if (vault.include_events) {
+    let events_newest = 0;
+    if (flush || vault.include_events) {
         const er = storelib.syncEvents(store, rt.events_since_seq, limit);
         events = er.events || [];
+        events_newest = er.newest_seq || 0;
         if (length(events)) {
             next_ev = events[length(events) - 1].seq;
         }
     }
 
     let logs = null;
-    if (force_logs || vault.include_logs) {
-        logs = syslogTailLines(200);
+    let logs_more = false;
+    if (flush) {
+        const gathered = gatherFlushLogChunks(vault, !rt.flush_snapshots_done);
+        logs = gathered.chunks;
+        logs_more = !!gathered.more;
+    }
+    else {
+        const srcs = vaultContinuousSources(vault);
+        if (length(srcs)) {
+            const gathered = gatherDeltaLogChunks(
+                vault, srcs, common.LOG_PUSH_MAX_LINES, common.LOG_PUSH_MAX_BYTES
+            );
+            logs = gathered.chunks;
+            logs_more = !!gathered.more;
+        }
     }
 
-    if (!force_logs && !length(sr.samples) && !length(events)
-        && (!logs || !length(logs))) {
-        rt.next_due_t = time() + (vault.interval_s || cfg.sample_interval);
+    const has_logs = logs && length(logs);
+    if (!length(sr.samples) && !length(events) && !has_logs) {
+        if (!flush) {
+            rt.next_due_t = time() + (vault.interval_s || cfg.sample_interval);
+        }
         return true;
     }
+
+    const samples_more = length(sr.samples) >= limit
+        && next_seq < (sr.newest_seq || 0);
+    const events_more = length(events) >= limit && next_ev < events_newest;
+    rt.last_push_more = !!(samples_more || events_more || logs_more);
+    const sent_cursors = sentLogCursors(logs);
 
     const body = {
         api_version: common.API_VERSION,
@@ -543,11 +881,13 @@ function pushOneVault(vault, force_logs)
     rt.last_attempt_t = time();
 
     const helper = "/usr/share/babel_monitor/push-post.sh";
-    /* Hard timeout around push-post (fetch already has -T 8) so a stuck
-     * uclient-fetch cannot freeze the control socket like Salem-AC3. */
+    const popen_s = flush ? common.POPEN_TIMEOUT_FLUSH_S : common.POPEN_TIMEOUT_PUSH_S;
+    const fetch_s = flush ? sprintf("%d", common.FETCH_TIMEOUT_FLUSH_S) : "8";
+    /* Hard timeout around push-post so a stuck uclient-fetch cannot freeze
+     * the control socket like Salem-AC3. */
     common.popenReadAll([
-        "/bin/sh", helper, url, vault.token, req, resp, codef, encoding
-    ], common.POPEN_TIMEOUT_PUSH_S);
+        "/bin/sh", helper, url, vault.token, req, resp, codef, encoding, fetch_s
+    ], popen_s);
     rt.in_flight = false;
 
     let rc = 1;
@@ -560,11 +900,13 @@ function pushOneVault(vault, force_logs)
     let ok = (rc === 0);
     let ack_sample = null;
     let ack_event = null;
+    let ack_json = null;
     if (ok) {
         const raw = fs.readfile(resp);
         if (raw != null && length(raw)) {
             try {
                 const j = json(raw);
+                ack_json = j;
                 if (j && j.ok === false) {
                     ok = false;
                     rt.last_error = j.error || "vault rejected";
@@ -588,7 +930,7 @@ function pushOneVault(vault, force_logs)
                     else if (length(sr.samples)) {
                         ack_sample = next_seq;
                     }
-                    if (vault.include_events) {
+                    if (flush || vault.include_events) {
                         if (j.events_ok === false) {
                             /* keep event cursor */
                         }
@@ -629,15 +971,25 @@ function pushOneVault(vault, force_logs)
         if (ack_event != null) {
             rt.events_since_seq = ack_event;
         }
-        rt.next_due_t = time() + (vault.interval_s || cfg.sample_interval);
+        applyLogAck(rt, ack_json, true, sent_cursors);
+        if (flush) {
+            rt.flush_snapshots_done = true;
+        }
+        else {
+            rt.next_due_t = time() + (vault.interval_s || cfg.sample_interval);
+        }
         return true;
     }
 
-    if (!rt.fail_window_start) {
-        rt.fail_window_start = time();
-    }
     if (!rt.last_error) {
         rt.last_error = sprintf("uclient-fetch rc=%d", rc);
+    }
+    if (flush) {
+        /* Stop/pre-update: do not retry for the 30-minute push window. */
+        return false;
+    }
+    if (!rt.fail_window_start) {
+        rt.fail_window_start = time();
     }
     const elapsed = time() - rt.fail_window_start;
     if (elapsed >= common.PUSH_RETRY_MAX_S) {
@@ -654,6 +1006,61 @@ function pushOneVault(vault, force_logs)
         rt.next_due_t = time() + 5;
     }
     return false;
+}
+
+/**
+ * Best-effort flush of every armed vault (stop / reboot / pre-update).
+ * Bounded by FLUSH_TOTAL_S. Unreachable vaults are logged; shutdown continues.
+ */
+function flushAllVaults()
+{
+    const deadline = time() + common.FLUSH_TOTAL_S;
+    const results = [];
+    const vaults = cfg.vaults || [];
+    for (let i = 0; i < length(vaults); i++) {
+        const vault = vaults[i];
+        const rt = ensureVaultRt(vault.vault_id);
+        const row = {
+            vault_id: vault.vault_id,
+            vault_name: vault.vault_name || "",
+            ok: true,
+            posts: 0,
+            error: ""
+        };
+        if (rt.stopped || !length(vault.callback_base) || !length(vault.token)) {
+            row.ok = false;
+            row.error = "not armed";
+            push(results, row);
+            continue;
+        }
+        rt.flush_snapshots_done = false;
+        let rounds = 0;
+        while (rounds < 6) {
+            rounds++;
+            if (time() >= deadline) {
+                row.ok = false;
+                row.error = "flush timeout";
+                break;
+            }
+            const attempt_before = rt.last_attempt_t;
+            const ok = pushOneVault(vault, true);
+            if (!ok) {
+                row.ok = false;
+                row.error = rt.last_error || "flush failed";
+                logMonitor(sprintf("flush vault %s failed: %s",
+                    vault.vault_id, row.error));
+                break;
+            }
+            if (rt.last_attempt_t !== attempt_before) {
+                row.posts++;
+            }
+            if (!rt.last_push_more) {
+                break;
+            }
+        }
+        push(results, row);
+    }
+    return { ok: true, vaults: results };
 }
 
 /* ucode resolves free names at function-definition time — callees must
@@ -865,8 +1272,8 @@ function doUpdateTick()
     }
 
     if (!update_state.logs_pushed) {
-        logMonitor(sprintf("update: pushing logs to vault %s before download", vault.vault_id));
-        pushOneVault(vault, true);
+        logMonitor("update: flushing vaults (samples/events/logs) before download");
+        flushAllVaults();
         update_state.logs_pushed = true;
     }
 
@@ -950,10 +1357,11 @@ function syslogFilterHit(service, f)
  * limit applies to the returned set. With filters: scan a fixed pre-filter
  * window (500 lines — cheap), match on service tag, then keep the last limit hits.
  */
-function readSyslogLines(limit, filters)
+function readSyslogLines(limit, filters, max_limit)
 {
-    const want = common.clampInt(limit, 1, 200, 50);
-    const pull = length(filters) ? 500 : want;
+    const cap = max_limit || 200;
+    const want = common.clampInt(limit, 1, cap, 50);
+    const pull = length(filters) ? (cap > 200 ? cap : 500) : want;
     const raw_lines = common.popenReadLines(
         ["/sbin/logread", "-l", sprintf("%d", pull)],
         common.POPEN_TIMEOUT_LOG_S
@@ -1035,9 +1443,10 @@ function parseFilterList(raw)
     return filters;
 }
 
-function readDmesgLines(limit)
+function readDmesgLines(limit, max_limit)
 {
-    const want = common.clampInt(limit, 1, 200, 80);
+    const cap = max_limit || 200;
+    const want = common.clampInt(limit, 1, cap, 80);
     const raw = common.popenReadLines(["/bin/dmesg"], common.POPEN_TIMEOUT_LOG_S);
     if (length(raw) <= want) {
         return raw;
@@ -1210,6 +1619,51 @@ function readInstalledApks()
         push(pkgs, cur);
     }
     return sortApksByName(pkgs);
+}
+
+function decodeSinceArg(args)
+{
+    let since = args.since || "";
+    if (args.since_b64) {
+        try {
+            since = b64dec(args.since_b64) || since;
+        }
+        catch (e) {
+        }
+    }
+    return `${since || ""}`;
+}
+
+function catchupLimitCap(args)
+{
+    if (args.catchup === "1" || args.since_b64 || (args.since && args.since !== "")) {
+        return 1000;
+    }
+    return 200;
+}
+
+function lastLineOr(lines, fallback)
+{
+    if (lines && length(lines)) {
+        return lines[length(lines) - 1];
+    }
+    return fallback || "";
+}
+
+/**
+ * Catch-up slice: lines after `since`, oldest first, capped by limit.
+ * Without since, keep last-N live UI behavior via caller.
+ */
+function catchupFromRing(ring, since, limit)
+{
+    const sl = sliceAfterCursor(ring, since || "");
+    const lines = takeLogSlice(ring, sl.start, limit, 0);
+    return {
+        since: since || "",
+        cursor: lastLineOr(lines, since || lastLineOr(ring, "")),
+        gap: sl.gap,
+        lines: lines
+    };
 }
 
 function readMeminfoKb(re)
@@ -1390,53 +1844,135 @@ function handleRequest(line)
     if (cmd === "syslog") {
         const limit = common.clampInt(args.limit || 50, 1, 200, 50);
         const filters = parseFilterList(args.filters);
+        const lines = readSyslogLines(limit, filters, 200);
         return {
             boot_id: store.boot_id,
             source: "syslog",
             limit: limit,
             filters: filters,
-            lines: readSyslogLines(limit, filters)
+            since: "",
+            cursor: lastLineOr(lines, ""),
+            gap: false,
+            lines: lines
         };
     }
     if (cmd === "logs") {
         const source = lc(args.source || "syslog");
-        const limit = common.clampInt(args.limit || 50, 1, 200, 50);
+        const cap = catchupLimitCap(args);
+        const limit = common.clampInt(args.limit || 50, 1, cap, 50);
+        const since = decodeSinceArg(args);
         if (source === "syslog") {
             const filters = parseFilterList(args.filters);
+            let lines;
+            let gap = false;
+            let cursor = "";
+            if (length(since)) {
+                let ring = readSyslogRing();
+                if (length(filters)) {
+                    const matched = [];
+                    for (let i = 0; i < length(ring); i++) {
+                        const service = syslogServiceName(ring[i]);
+                        let hit = false;
+                        for (let fi = 0; fi < length(filters); fi++) {
+                            if (syslogFilterHit(service, filters[fi])) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if (hit) {
+                            push(matched, ring[i]);
+                        }
+                    }
+                    ring = matched;
+                }
+                const got = catchupFromRing(ring, since, limit);
+                lines = got.lines;
+                gap = got.gap;
+                cursor = got.cursor;
+            }
+            else {
+                lines = readSyslogLines(limit, filters, cap);
+                cursor = lastLineOr(lines, "");
+            }
             return {
                 boot_id: store.boot_id,
                 source: "syslog",
                 limit: limit,
                 filters: filters,
-                lines: readSyslogLines(limit, filters)
+                since: since,
+                cursor: cursor,
+                gap: gap,
+                lines: lines
             };
         }
         if (source === "dumps") {
             const src = fileSourceMeta("/var/run/babel.sock");
+            const lines = readBabelDumpLines();
+            let out_lines = lines;
+            let gap = false;
+            let cursor = lastLineOr(lines, "");
+            if (length(since)) {
+                const got = catchupFromRing(lines, since, limit);
+                out_lines = got.lines;
+                gap = got.gap;
+                cursor = got.cursor;
+            }
             return {
                 boot_id: store.boot_id,
                 source: "dumps",
                 source_path: src.path,
                 source_mtime: src.mtime,
-                lines: readBabelDumpLines()
+                since: since,
+                cursor: cursor,
+                gap: gap,
+                lines: out_lines
             };
         }
         if (source === "lqm") {
             const src = fileSourceMeta("/tmp/lqm.info");
+            const lines = readLqmInfoLines();
+            let out_lines = lines;
+            let gap = false;
+            let cursor = lastLineOr(lines, "");
+            if (length(since)) {
+                const got = catchupFromRing(lines, since, limit);
+                out_lines = got.lines;
+                gap = got.gap;
+                cursor = got.cursor;
+            }
             return {
                 boot_id: store.boot_id,
                 source: "lqm",
                 source_path: src.path,
                 source_mtime: src.mtime,
-                lines: readLqmInfoLines()
+                since: since,
+                cursor: cursor,
+                gap: gap,
+                lines: out_lines
             };
         }
         if (source === "dmesg") {
+            let lines;
+            let gap = false;
+            let cursor = "";
+            if (length(since)) {
+                const got = catchupFromRing(readDmesgRing(), since, limit);
+                lines = got.lines;
+                gap = got.gap;
+                cursor = got.cursor;
+            }
+            else {
+                lines = readDmesgLines(limit, cap);
+                cursor = lastLineOr(lines, "");
+            }
             return {
                 boot_id: store.boot_id,
                 source: "dmesg",
                 limit: limit,
-                lines: readDmesgLines(limit)
+                since: since,
+                cursor: cursor,
+                gap: gap,
+                lines: lines
             };
         }
         if (source === "apks") {
@@ -1478,6 +2014,10 @@ function handleRequest(line)
             },
             status: metaObj()
         };
+    }
+    if (cmd === "flush-vaults") {
+        logMonitor("flush-vaults: sending remaining samples/events/logs");
+        return flushAllVaults();
     }
     if (cmd === "push-status") {
         samplelib.refreshIdentity(store);
@@ -1619,6 +2159,17 @@ function handleRequest(line)
         const interval_s = common.clampInt(args.interval_s || cfg.sample_interval, 5, 300, cfg.sample_interval);
         const include_events = args.include_events == null ? true : common.parseBool(args.include_events, true);
         const include_logs = args.include_logs == null ? false : common.parseBool(args.include_logs, false);
+        let log_sources_raw = args.log_sources || "";
+        if (args.log_sources_b64) {
+            try {
+                log_sources_raw = b64dec(args.log_sources_b64) || log_sources_raw;
+            }
+            catch (e) {
+            }
+        }
+        const log_sources = configlib.normalizeLogSources(
+            length(trim(`${log_sources_raw}`)) ? log_sources_raw : null
+        );
         let vault_name = args.vault_name || "";
         let vault_id = args.vault_id || "";
         if (args.vault_b64) {
@@ -1647,7 +2198,8 @@ function handleRequest(line)
             token: token,
             interval_s: interval_s,
             include_events: include_events,
-            include_logs: include_logs
+            include_logs: include_logs,
+            log_sources: log_sources
         });
         const rt = ensureVaultRt(vault.vault_id);
         rt.stopped = false;
@@ -1656,6 +2208,7 @@ function handleRequest(line)
         rt.since_seq = 0;
         rt.events_since_seq = 0;
         rt.next_due_t = 0;
+        resetLogCursors(rt);
         touchVault(vault.vault_id);
 
         /* Optional update offer encoded as b64 JSON */

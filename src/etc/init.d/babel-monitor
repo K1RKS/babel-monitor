@@ -15,5 +15,15 @@ start_service() {
 }
 
 stop_service() {
+	# Flush remaining samples/events/logs while monitord is still alive.
+	# Hard timeout so reboot/upgrade cannot hang on a vault POST.
+	if [ -S /var/run/babel-monitor.sock ] && [ -x /usr/bin/babel-monitor ]; then
+		if [ -x /usr/share/babel_monitor/run-timeout.sh ]; then
+			/usr/share/babel_monitor/run-timeout.sh 10 /usr/bin/babel-monitor -flush-vaults \
+				>/dev/null 2>&1 || true
+		else
+			/usr/bin/babel-monitor -flush-vaults >/dev/null 2>&1 || true
+		fi
+	fi
 	rm -f /var/run/babel-monitor.sock /var/run/babel-monitor.pid
 }

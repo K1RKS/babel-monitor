@@ -4,7 +4,7 @@ Side-loaded AREDN APK that keeps Babel / LQM / arednlink metrics in RAM, exposes
 stateless JSON pull API for external historians, a public status page, and a
 live-config CLI.
 
-- Package: `babel-monitor-0.1.103-r0.apk`
+- Package: `babel-monitor-0.1.104-r0.apk`
 - Daemon: `babel-monitord`
 - CLI: `babel-monitor`
 - Status UI: `/babel-monitor/`
@@ -17,7 +17,7 @@ live-config CLI.
 ./build.sh
 ```
 
-APK lands in `dist/babel-monitor-0.1.103-r0.apk`.
+APK lands in `dist/babel-monitor-0.1.104-r0.apk`.
 
 ## Install on a node
 
@@ -30,23 +30,23 @@ From the work-area root (after configuring `install_package_remotely.conf`):
 Or copy the APK and:
 
 ```sh
-apk add --allow-untrusted /tmp/babel-monitor-0.1.103-r0.apk
+apk add --allow-untrusted /tmp/babel-monitor-0.1.104-r0.apk
 ```
 
-## Push API (api_version 19)
+## Push API (api_version 20)
 
 Vault-initiated enroll for babel-vault (cleartext HTTP only). **Multiple vaults** may register; each upserts by `vault_id` / `vault_name`.
 
 | Query | Purpose |
 |------|---------|
-| `?api=push-register` | Upsert one vault (POST JSON or query): `callback_base`, `token`, `mac`, optional `vault_id` / `vault_name` / `ingest_path` / `interval_s` / events/logs flags / `babel_monitor_update` (`stable` and/or `nightly`) |
+| `?api=push-register` | Upsert one vault (POST JSON or query): `callback_base`, `token`, `mac`, optional `vault_id` / `vault_name` / `ingest_path` / `interval_s` / `include_events` / `include_logs` / `log_sources` (`syslog`,`dmesg`,`lqm`,`dumps`) / `babel_monitor_update` (`stable` and/or `nightly`) |
 | `?api=push-status` | Per-vault arming/retry state + `active_count` + update offer summary (token not echoed) |
 | `?api=push-clear` | Disarm one vault (`vault_id` / `vault_name`) or all |
 | `?api=update-status` | Current APK update offer / install state for the node’s `update_track` |
 | `?api=update-install` | Admin-only: download+install the track’s offered APK (same path as auto-update) |
 | `?api=setup` | Ring options + `auto_update` + `update_track`; `?auto_update=` / `?update_track=stable\|nightly` require admin `authV1` |
 
-Node POSTs sample/event batches to each vault’s `{callback_base}{ingest_path}` using **dense** schema-aligned int rows (`sample_encoding: "dense"`) plus a shared `labels[]` dictionary, optionally **gzip**-compressed (`Content-Encoding: gzip` when body ≥ `compress_min_bytes`). On continuous failure a vault retries up to **30 minutes**, then that session is dropped until re-registered. Optional `babel_monitor_update` on register or ingest ACK may advertise independent **stable** and **nightly** APKs. UCI `update_track` (`stable` default) and `auto_update` (default off) control APK updates. Contracts: [`docs/babel-vault-push-ingest.md`](docs/babel-vault-push-ingest.md), [`docs/babel-vault-update-api.md`](docs/babel-vault-update-api.md).
+Node POSTs sample/event batches to each vault’s `{callback_base}{ingest_path}` using **dense** schema-aligned int rows (`sample_encoding: "dense"`) plus a shared `labels[]` dictionary, optionally **gzip**-compressed (`Content-Encoding: gzip` when body ≥ `compress_min_bytes`). When a vault registers `include_logs`, interval POSTs also carry **new** `syslog` / `dmesg` lines since the last ACK (per-vault RAM cursors; never a repeating last-200 tail). `lqm` / `dumps` are flush-only. On continuous failure a vault retries up to **30 minutes**, then that session is dropped until re-registered. Optional `babel_monitor_update` on register or ingest ACK may advertise independent **stable** and **nightly** APKs. UCI `update_track` (`stable` default) and `auto_update` (default off) control APK updates. On stop/reboot/upgrade, monitord flushes remaining samples, events, and logs while still running. Contracts: [`docs/babel-vault-push-ingest.md`](docs/babel-vault-push-ingest.md), [`docs/babel-vault-update-api.md`](docs/babel-vault-update-api.md).
 
 ## On-node storage
 
@@ -70,6 +70,7 @@ babel-monitor -h
 babel-monitor -interval 30 -compress off
 babel-monitor -enabled off     # pause sampling; API still serves RAM
 babel-monitor -ring-size 1h    # resize sample ring (clears history)
+babel-monitor -flush-vaults    # remaining samples/events/logs to armed vaults
 ```
 
 | Flag | UCI | Default |
@@ -82,6 +83,7 @@ babel-monitor -ring-size 1h    # resize sample ring (clears history)
 | `-ring-size` | `ring_size` | set at install from free RAM (`none`/`5m`/`30m`/`1h`/`4h`/`24h`) |
 | `-auto-update` | `auto_update` | off |
 | `-update-track` | `update_track` | stable (`stable` \| `nightly`) |
+| `-flush-vaults` | — | one-shot flush of remaining samples/events/logs (lab / stop path) |
 
 Changes apply via the control socket and persist to `/etc/config/babel-monitor` without restarting the daemon.
 
@@ -97,7 +99,7 @@ Base: `/cgi-bin/babel-monitor`
 | `?api=events&since_seq=N` | Event ring |
 | `?api=live` | Current neighbors + latest sample + optional `wg` tunnel counts |
 | `?api=series&seconds=S&end_age=A` | Samples in `[now-A-S, now-A]` (S capped at **300**/5m per request; UI fetches longer windows as slices) |
-| `?api=logs&source=S&filters=F&limit=N` | Log panel: `syslog` (filters match OpenWrt service tag `name[pid]:` — e.g. babel-monitord,babeld_wrapper,babel_monitor,uhttpd,netifd,dropbear,procd,update-time,dnsmasq,arednlink), `dumps`, `lqm`, `dmesg`, `apks` (same package list as `?api=apks`) |
+| `?api=logs&source=S&filters=F&limit=N` | Log panel: `syslog` (filters match OpenWrt service tag `name[pid]:` — e.g. babel-monitord,babeld_wrapper,babel_monitor,uhttpd,netifd,dropbear,procd,update-time,dnsmasq,arednlink), `dumps`, `lqm`, `dmesg`, `apks` (same package list as `?api=apks`). Live UI default `limit` 50 / max 200. Vault catch-up: `since=<cursor>` returns later lines plus `cursor` / `gap`; `limit` may be up to 1000 when `since` or `vault_id` is present |
 | `?api=download&source=S` | Full raw download (no filters/tail): `syslog`, `lqm`, `dmesg`, `dumps` — streamed attachment named `{hostname}-{source}-yyyymmdd.ext` |
 | `?api=syslog&limit=N&filters=F` | Alias of logs source=syslog |
 | `?api=apks` | Installed APK inventory from `/lib/apk/db/installed` (sorted by name; not stored in the ring): `count`, `packages[]` with `name`, `version`, `arch`, `size` (installed bytes), `description`, `license`, `origin`, `installed` (unix time when present) |
@@ -107,7 +109,7 @@ Optional `compress=1|0|on|off` (default from UCI; gzip level 1 when body ≥ `co
 
 Gap-tolerant: HTTP 200 when the daemon is up; responses include `truncated`, `gap_before`, `next_seq`, `complete`, `boot_id`. No per-poller state on the node.
 
-`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **19**.
+`api_version` is the stable pull-API contract for central servers (also on `live.meta` / CLI status). Bump it when clients must change how they talk to a node; do not conflate with `schema_version` (in-RAM sample layout) or `package_version` (APK). Current value: **20**.
 
 ### Sample host / RF / link fields (schema 13)
 
